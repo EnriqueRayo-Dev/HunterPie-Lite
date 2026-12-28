@@ -1,0 +1,129 @@
+name: Release HunterPie.Lite
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - '!v*.*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish (e.g. 2.1.0)'
+        required: true
+        type: string
+      notes:
+        description: 'Optional release notes summary'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $version = $env:INPUT_VERSION.Trim().TrimStart('v', 'V')
+          } else {
+            $version = $env:REF_NAME.Trim().TrimStart('v', 'V')
+          }
+
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version '$version'. Expected X.Y.Z (e.g. 2.1.0)."
+          }
+
+          $tag = "v$version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release version=$version tag=$tag"
+
+      - name: Run unit tests
+        run: dotnet test HunterPie.Lite.slnx -c Release --nologo
+
+      - name: Install Inno Setup 6
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          } else {
+            Write-Host "Inno Setup 6 already installed."
+          }
+
+      - name: Build packages and manifest.json
+        env:
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          & .\Scripts\Publish-Lite.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -RepoOwner "${{ github.repository_owner }}" `
+            -RepoName "${{ github.event.repository.name }}" `
+            -ReleaseNotes ([string]$env:RELEASE_NOTES)
+
+      - name: Verify generated release artifacts
+        run: |
+          $v = "${{ steps.meta.outputs.version }}"
+          $expected = @(
+            "dist\manifest.json",
+            "dist\SHA256SUMS.txt",
+            "dist\HunterPie.Lite-Setup-v$v.exe",
+            "dist\HunterPie.Lite-v$v-win-x64-self-contained.zip",
+            "dist\HunterPie.Lite-v$v-win-x64-slim.zip"
+          )
+          foreach ($path in $expected) {
+            if (-not (Test-Path $path)) {
+              throw "Missing expected release artifact: $path"
+            }
+            $size = (Get-Item $path).Length
+            Write-Host "Verified $path ($size bytes)"
+          }
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          $v = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $assets = @(
+            "dist\manifest.json",
+            "dist\SHA256SUMS.txt",
+            "dist\HunterPie.Lite-Setup-v$v.exe",
+            "dist\HunterPie.Lite-v$v-win-x64-self-contained.zip",
+            "dist\HunterPie.Lite-v$v-win-x64-slim.zip"
+          )
+
+          $releaseExists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = $true
+          }
+
+          if ($releaseExists) {
+            gh release upload $tag @assets --clobber
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_NOTES)) {
+            gh release create $tag @assets --title "HunterPie.Lite $tag" --notes "$env:RELEASE_NOTES"
+          } else {
+            gh release create $tag @assets --title "HunterPie.Lite $tag" --generate-notes
+          }

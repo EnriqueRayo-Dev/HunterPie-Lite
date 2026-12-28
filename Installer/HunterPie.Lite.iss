@@ -3,7 +3,7 @@
 ; official Windows Start Menu + Desktop shortcuts, Windows Apps & Features uninstaller, and config-preserving upgrades.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "2.1.0"
 #endif
 
 #ifndef SourceDir
@@ -82,3 +82,23 @@ Type: files; Name: "{app}\lite-config.json.tmp"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchApp}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait; Check: IsAutoUpdate
+
+[Code]
+function IsAutoUpdate: Boolean;
+var
+  i: Integer;
+begin
+  Result := ExpandConstant('{param:autoupdate|0}') = '1';
+  if Result then
+    Exit;
+
+  for i := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(i), '/AUTOUPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;

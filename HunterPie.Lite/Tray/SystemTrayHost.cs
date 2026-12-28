@@ -4,6 +4,7 @@ using HunterPie.Lite.Localization;
 using HunterPie.Lite.Native;
 using HunterPie.Lite.Overlay;
 using HunterPie.Lite.Sync;
+using HunterPie.Lite.Update;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -25,7 +26,10 @@ public sealed class SystemTrayHost : IDisposable
     private const uint CmdExit = 1005;
     private const uint CmdCopyRoom = 1006;
     private const uint CmdDisconnectSync = 1007;
+    private const uint CmdCheckUpdates = 1008;
+    private const uint CmdApplyUpdate = 1009;
 
+    private readonly object _trayLock = new();
     private readonly OverlayWindow _window;
     private readonly WildsBackendHost _backend;
     private readonly LiteConfig _config;
@@ -38,8 +42,11 @@ public sealed class SystemTrayHost : IDisposable
     private BackendConnectionState _state = BackendConnectionState.Waiting;
     private string _statusDetail = string.Empty;
     private SyncStatusSnapshot _syncStatus = SyncStatusSnapshot.Off;
+    private UpdateStatusSnapshot _updateStatus = UpdateStatusSnapshot.CreateIdle(Program.AppVersion);
     private Action _copyRoomCode = static () => { };
     private Action _disconnectSync = static () => { };
+    private Action _checkUpdates = static () => { };
+    private Action _applyUpdate = static () => { };
     private bool _disposed;
 
     public SystemTrayHost(
@@ -76,6 +83,21 @@ public sealed class SystemTrayHost : IDisposable
         UpdateTooltipAndBalloon();
     }
 
+    public void ConfigureUpdateActions(Action checkNow, Action applyNow)
+    {
+        _checkUpdates = checkNow ?? (static () => { });
+        _applyUpdate = applyNow ?? (static () => { });
+    }
+
+    public void UpdateAppUpdateStatus(UpdateStatusSnapshot status)
+    {
+        _updateStatus = status;
+        UpdateTooltipAndBalloon();
+    }
+
+    public void ShowBalloonNotification(string title, string body, bool isWarning = false) =>
+        UpdateTooltipAndBalloon(title, body, isWarning);
+
     public static void OpenShellFile(string path)
     {
         try
@@ -104,31 +126,37 @@ public sealed class SystemTrayHost : IDisposable
 
     private void AddTrayIcon()
     {
-        var nid = CreateBaseNotifyData();
-        nid.uFlags = Win32.NIF_MESSAGE | Win32.NIF_ICON | Win32.NIF_TIP;
-        nid.szTip = TruncateTip(GetStatusTooltip());
+        lock (_trayLock)
+        {
+            var nid = CreateBaseNotifyData();
+            nid.uFlags = Win32.NIF_MESSAGE | Win32.NIF_ICON | Win32.NIF_TIP;
+            nid.szTip = TruncateTip(GetStatusTooltip());
 
-        _iconAdded = Win32.Shell_NotifyIconW(Win32.NIM_ADD, ref nid);
+            _iconAdded = Win32.Shell_NotifyIconW(Win32.NIM_ADD, ref nid);
+        }
     }
 
     private void UpdateTooltipAndBalloon(string? balloonTitle = null, string? balloonBody = null, bool isWarning = false)
     {
-        if (!_iconAdded || _disposed)
-            return;
-
-        var nid = CreateBaseNotifyData();
-        nid.uFlags = Win32.NIF_TIP;
-        nid.szTip = TruncateTip(GetStatusTooltip());
-
-        if (!string.IsNullOrWhiteSpace(balloonTitle) && !string.IsNullOrWhiteSpace(balloonBody))
+        lock (_trayLock)
         {
-            nid.uFlags |= Win32.NIF_INFO;
-            nid.szInfoTitle = balloonTitle.Length > 60 ? balloonTitle[..60] : balloonTitle;
-            nid.szInfo = balloonBody.Length > 250 ? balloonBody[..250] : balloonBody;
-            nid.dwInfoFlags = isWarning ? Win32.NIIF_WARNING : Win32.NIIF_INFO;
-        }
+            if (!_iconAdded || _disposed)
+                return;
 
-        Win32.Shell_NotifyIconW(Win32.NIM_MODIFY, ref nid);
+            var nid = CreateBaseNotifyData();
+            nid.uFlags = Win32.NIF_TIP;
+            nid.szTip = TruncateTip(GetStatusTooltip());
+
+            if (!string.IsNullOrWhiteSpace(balloonTitle) && !string.IsNullOrWhiteSpace(balloonBody))
+            {
+                nid.uFlags |= Win32.NIF_INFO;
+                nid.szInfoTitle = balloonTitle.Length > 60 ? balloonTitle[..60] : balloonTitle;
+                nid.szInfo = balloonBody.Length > 250 ? balloonBody[..250] : balloonBody;
+                nid.dwInfoFlags = isWarning ? Win32.NIIF_WARNING : Win32.NIIF_INFO;
+            }
+
+            Win32.Shell_NotifyIconW(Win32.NIM_MODIFY, ref nid);
+        }
     }
 
     private Win32.NOTIFYICONDATAW CreateBaseNotifyData() => new()
@@ -210,6 +238,38 @@ public sealed class SystemTrayHost : IDisposable
             }
             Win32.AppendMenuW(menu, Win32.MF_SEPARATOR, 0, null);
 
+            if (_updateStatus.State is UpdateState.ReadyToApply or UpdateState.ReadyManualDownload
+                && !string.IsNullOrEmpty(_updateStatus.LatestVersion))
+            {
+                string applyKey = _updateStatus.State == UpdateState.ReadyManualDownload ? "TRAY_UPD_MANUAL" : "TRAY_UPD_APPLY";
+                Win32.AppendMenuW(menu, Win32.MF_STRING, CmdApplyUpdate, string.Format(_loc.UiText(applyKey), _updateStatus.LatestVersion));
+            }
+
+            switch (_updateStatus.State)
+            {
+                case UpdateState.Checking:
+                    Win32.AppendMenuW(menu, Win32.MF_STRING | Win32.MF_GRAYED, CmdCheckUpdates, _loc.UiText("TRAY_UPD_CHECKING"));
+                    break;
+                case UpdateState.Downloading:
+                    Win32.AppendMenuW(
+                        menu,
+                        Win32.MF_STRING | Win32.MF_GRAYED,
+                        CmdCheckUpdates,
+                        string.Format(_loc.UiText("TRAY_UPD_DOWNLOADING"), _updateStatus.LatestVersion ?? "", _updateStatus.DownloadPercent));
+                    break;
+                case UpdateState.Applying:
+                case UpdateState.UpdatedRestarting:
+                    Win32.AppendMenuW(
+                        menu,
+                        Win32.MF_STRING | Win32.MF_GRAYED,
+                        CmdCheckUpdates,
+                        string.Format(_loc.UiText("SETTINGS_UPD_APPLYING"), _updateStatus.LatestVersion ?? ""));
+                    break;
+                default:
+                    Win32.AppendMenuW(menu, Win32.MF_STRING, CmdCheckUpdates, _loc.UiText("TRAY_UPD_CHECK"));
+                    break;
+            }
+
             Win32.AppendMenuW(menu, Win32.MF_STRING, CmdOpenLog, _loc.UiText("TRAY_OPEN_LOG"));
             Win32.AppendMenuW(menu, Win32.MF_STRING, CmdExit, _loc.UiText("TRAY_EXIT"));
 
@@ -259,6 +319,14 @@ public sealed class SystemTrayHost : IDisposable
                 _disconnectSync();
                 return;
 
+            case CmdCheckUpdates:
+                _checkUpdates();
+                return;
+
+            case CmdApplyUpdate:
+                _applyUpdate();
+                return;
+
             case CmdOpenLog:
                 OpenShellFile(_logPath);
                 return;
@@ -289,7 +357,12 @@ public sealed class SystemTrayHost : IDisposable
             _ => string.Empty
         };
 
-        return baseLine + syncSuffix;
+        string updateSuffix = _updateStatus.State is UpdateState.ReadyToApply or UpdateState.ReadyManualDownload
+            && !string.IsNullOrEmpty(_updateStatus.LatestVersion)
+            ? $" • {string.Format(_loc.UiText("TRAY_UPD_SHORT"), _updateStatus.LatestVersion)}"
+            : string.Empty;
+
+        return baseLine + syncSuffix + updateSuffix;
     }
 
     private string GetStatusTooltip() => $"HunterPie.Lite {GetStatusLine()}";
@@ -306,11 +379,14 @@ public sealed class SystemTrayHost : IDisposable
         _window.TrayMessageReceived -= OnTrayMessage;
         _backend.ConnectionStateChanged -= OnConnectionStateChanged;
 
-        if (_iconAdded)
+        lock (_trayLock)
         {
-            var nid = CreateBaseNotifyData();
-            Win32.Shell_NotifyIconW(Win32.NIM_DELETE, ref nid);
-            _iconAdded = false;
+            if (_iconAdded)
+            {
+                var nid = CreateBaseNotifyData();
+                Win32.Shell_NotifyIconW(Win32.NIM_DELETE, ref nid);
+                _iconAdded = false;
+            }
         }
 
         if (_ownsIcon && _hIcon != IntPtr.Zero)

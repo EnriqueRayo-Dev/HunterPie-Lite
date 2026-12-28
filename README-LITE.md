@@ -1,4 +1,4 @@
-# HunterPie.Lite (para Monster Hunter Wilds) — v2.0.0
+# HunterPie.Lite (para Monster Hunter Wilds) — v2.1.0
 
 Overlay ultra-ligero para **Monster Hunter Wilds** enfocado en **rendimiento puro**, **seguridad antibaneo**, **sincronización Host → Cliente en multijugador** y **mínimo impacto en FPS / input lag** (compatible con **G-Sync**, **MPO3** y **DLSS Frame Generation**), construido sobre el backend oficial de [HunterPie](https://github.com/HunterPie/HunterPie) (licencia Apache-2.0) y una interfaz nativa en **1 sola ventana DirectComposition + Direct2D + DirectWrite** (`.NET 10`, sin WPF).
 
@@ -18,7 +18,13 @@ Overlay ultra-ligero para **Monster Hunter Wilds** enfocado en **rendimiento pur
 
 ---
 
-## Novedades principales (`v2.0.0`)
+## Novedades principales (`v2.1.0`)
+
+### Actualizaciones Automáticas Plug & Play (`v2.1.0`)
+- **Actualizador nativo con SHA-256:** detecta la variante (`self-contained`, `slim` o instalación Inno Setup), descarga y verifica integridad **SHA-256** antes de aplicar cambios.
+- **Cero interrupciones al jugar:** si MH Wilds está cerrado, actualiza y reinicia solo; si estás jugando, avisa en la bandeja y aplica automáticamente al cerrar el juego o al salir.
+- **Mapas `.map` automáticos:** ante un parche nuevo de MH Wilds, descarga y valida `MonsterHunterWilds.<version>.map` sin esperar un nuevo instalador.
+- **Publicación automatizada:** workflow de GitHub Actions ([release-lite.yaml](.github/workflows/release-lite.yaml)) que compila, prueba, genera `manifest.json` y publica cada tag `vX.Y.Z`.
 
 ### Sincronización Multijugador Host → Clientes (`Sync v2.0`)
 En Monster Hunter Wilds, los clientes que se unen a la misión de otra persona no siempre reciben todos los datos de partes rotas, montura, flash, trampas o estados acumulados en memoria local. **Sync v2.0** resuelve esto sin tocar el juego:
@@ -77,11 +83,23 @@ Para mantener **0 ms extra de input lag** con Frame Generation (2x / Multi Frame
 
 ---
 
-## Cómo actualizar tras un nuevo parche de Monster Hunter Wilds
+## Actualizaciones automáticas (Plug & Play)
 
-### Para usuarios finales (sin recompilar)
-1. Descarga el nuevo archivo `MonsterHunterWilds.<version>.map` desde [HunterPie/HunterPie (`HunterPie/Address`)](https://github.com/HunterPie/HunterPie/tree/main/HunterPie/Address).
-2. Cópialo dentro de la carpeta `Address\` junto a `HunterPie.Lite.exe` y reinicia.
+### Para usuarios finales
+- **Actualización de la aplicación:** al iniciar (y periódicamente), `HunterPie.Lite` consulta `manifest.json` en la última GitHub Release y verifica la integridad **SHA-256** del paquete correspondiente (`self-contained` o `slim`):
+  - Si **Monster Hunter Wilds está cerrado**, actualiza los archivos de forma silenciosa y se reinicia preservando `lite-config.json`.
+  - Si **estás jugando**, avisa en la bandeja del sistema y aplica la actualización automáticamente al cerrar el juego o al salir (también puedes aplicarla en 1 clic desde la bandeja o `General`).
+  - Si la instalación está en una carpeta protegida de solo lectura (ej. `C:\Program Files`), ofrece descargar el instalador desde la Release.
+- **Mapas `.map` automáticos:** cuando Capcom lanza un parche nuevo de MH Wilds, `HunterPie.Lite` intenta descargar y validar automáticamente `MonsterHunterWilds.<version>.map` desde este repositorio o desde `HunterPie/HunterPie`, sin esperar un nuevo ejecutable. También puedes copiar un `.map` manualmente en `Address\` junto a `HunterPie.Lite.exe`.
+
+### Para publicar una nueva versión (GitHub Actions)
+1. Actualiza `<Version>` en `HunterPie.Lite\HunterPie.Lite.csproj` si corresponde (opcional: el workflow pasa `-Version` al empaquetar).
+2. Crea y sube un tag `vX.Y.Z`:
+```powershell
+git tag v2.1.0
+git push origin v2.1.0
+```
+El workflow [release-lite.yaml](.github/workflows/release-lite.yaml) ejecuta las pruebas, compila los paquetes (`Setup.exe`, ZIP `self-contained`, ZIP `slim`), genera `manifest.json` y `SHA256SUMS.txt`, y publica la GitHub Release automáticamente.
 
 ### Para desarrollo (sincronizando con `upstream`)
 ```powershell
@@ -106,7 +124,7 @@ dotnet test HunterPie.Lite.slnx -c Release
 npm --prefix Relay\cloudflare-worker test
 
 # Generar instalador Setup .exe + paquetes ZIP portables (self-contained y slim) en dist\
-powershell -ExecutionPolicy Bypass -File Scripts\Publish-Lite.ps1 -Version "2.0.0"
+powershell -ExecutionPolicy Bypass -File Scripts\Publish-Lite.ps1 -Version "2.1.0"
 ```
 
 ---

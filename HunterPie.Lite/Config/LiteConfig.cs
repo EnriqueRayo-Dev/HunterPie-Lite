@@ -276,6 +276,30 @@ public sealed class SyncOptions
     }
 }
 
+public sealed class UpdateOptions
+{
+    public const string DefaultRepositoryOwner = "EnriqueRayo-Dev";
+    public const string DefaultRepositoryName = "HunterPie-Lite";
+    public const string DefaultManifestUrl = "https://github.com/EnriqueRayo-Dev/HunterPie-Lite/releases/latest/download/manifest.json";
+    public const string DefaultOriginMapBaseUrl = "https://raw.githubusercontent.com/EnriqueRayo-Dev/HunterPie-Lite/lite/main/HunterPie/Address/";
+    public const string DefaultUpstreamMapBaseUrl = "https://raw.githubusercontent.com/HunterPie/HunterPie/main/HunterPie/Address/";
+
+    public bool AutoUpdateEnabled { get; set; } = true;
+    public bool AutoInstallWhenIdle { get; set; } = true;
+    public bool AutoUpdateMaps { get; set; } = true;
+    public string ManifestUrl { get; set; } = string.Empty;
+
+    public void Sanitize()
+    {
+        ManifestUrl = (ManifestUrl ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(ManifestUrl) && !ManifestUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            ManifestUrl = string.Empty;
+    }
+
+    public string GetEffectiveManifestUrl() =>
+        string.IsNullOrWhiteSpace(ManifestUrl) ? DefaultManifestUrl : ManifestUrl;
+}
+
 public sealed class LiteConfig
 {
     private static readonly JsonSerializerSettings SerializerSettings = new()
@@ -367,6 +391,7 @@ public sealed class LiteConfig
     public MonsterWidgetOptions MonsterOptions { get; set; } = new();
     public DamageWidgetOptions DamageOptions { get; set; } = new();
     public SyncOptions Sync { get; set; } = new();
+    public UpdateOptions Updates { get; set; } = new();
 
     public static string GetConfigPath()
     {
@@ -460,6 +485,7 @@ public sealed class LiteConfig
         MonsterOptions ??= new MonsterWidgetOptions();
         DamageOptions ??= new DamageWidgetOptions();
         (Sync ??= new SyncOptions()).Sanitize();
+        (Updates ??= new UpdateOptions()).Sanitize();
 
         MonsterWidget.Width = MonsterWidget.Width <= 1f
             ? WidgetPlacement.DefaultMonsterWidth

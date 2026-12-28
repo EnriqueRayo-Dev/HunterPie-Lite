@@ -5,6 +5,7 @@ using HunterPie.Lite.Localization;
 using HunterPie.Lite.Native;
 using HunterPie.Lite.Overlay.Widgets;
 using HunterPie.Lite.Sync;
+using HunterPie.Lite.Update;
 using System.Diagnostics;
 using System.Drawing;
 using System.Numerics;
@@ -136,6 +137,12 @@ public sealed class OverlayWindow : IDisposable
         SyncConnectionState.FallbackLocal or SyncConnectionState.Reconnecting => 3,
         _ => 0
     };
+
+    public void UpdateAppUpdateStatus(UpdateStatusSnapshot status)
+    {
+        if (_designMode)
+            RequestRedraw();
+    }
 
     public void RequestRedraw()
     {

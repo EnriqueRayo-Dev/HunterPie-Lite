@@ -1,6 +1,9 @@
 ﻿param(
     [string]$Configuration = "Release",
-    [string]$Version = "2.0.0",
+    [string]$Version = "2.1.0",
+    [string]$RepoOwner = "EnriqueRayo-Dev",
+    [string]$RepoName = "HunterPie-Lite",
+    [string]$ReleaseNotes = "",
     [switch]$SkipSelfContained,
     [switch]$SkipSlim,
     [switch]$SkipInstaller
@@ -103,5 +106,62 @@ if (-not $SkipInstaller -and -not $SkipSelfContained) {
         Write-Host "`n[Skip] Inno Setup 6 not found — skipping Setup .exe (install via: winget install JRSoftware.InnoSetup --scope user)" -ForegroundColor Yellow
     }
 }
+
+$tag = "v$Version"
+$releaseBaseUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/$tag"
+$releasePageUrl = "https://github.com/$RepoOwner/$RepoName/releases/tag/$tag"
+
+function New-PackageEntry {
+    param([string]$FileName)
+    $fullPath = Join-Path $DistDir $FileName
+    if (-not (Test-Path $fullPath)) {
+        return $null
+    }
+    $hash = (Get-FileHash -Path $fullPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $size = (Get-Item $fullPath).Length
+    return [ordered]@{
+        fileName  = $FileName
+        url       = "$releaseBaseUrl/$FileName"
+        sha256    = $hash
+        sizeBytes = $size
+    }
+}
+
+$selfContainedFile = "HunterPie.Lite-v$Version-win-x64-self-contained.zip"
+$slimFile = "HunterPie.Lite-v$Version-win-x64-slim.zip"
+$installerFile = "HunterPie.Lite-Setup-v$Version.exe"
+
+$selfContainedEntry = New-PackageEntry -FileName $selfContainedFile
+$slimEntry = New-PackageEntry -FileName $slimFile
+$installerEntry = New-PackageEntry -FileName $installerFile
+
+$manifest = [ordered]@{
+    schemaVersion  = 1
+    version        = $Version
+    tag            = $tag
+    publishedAtUtc = [DateTime]::UtcNow.ToString("o")
+    releaseUrl     = $releasePageUrl
+    notes          = $ReleaseNotes
+    packages       = [ordered]@{
+        selfContained = $selfContainedEntry
+        slim          = $slimEntry
+        installer     = $installerEntry
+    }
+}
+
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$manifestPath = Join-Path $DistDir "manifest.json"
+[System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5), $utf8NoBom)
+Write-Host "Created: $manifestPath" -ForegroundColor Green
+
+$checksumLines = @()
+foreach ($entry in @($selfContainedEntry, $slimEntry, $installerEntry)) {
+    if ($null -ne $entry) {
+        $checksumLines += "$($entry.sha256)  $($entry.fileName)"
+    }
+}
+$checksumsPath = Join-Path $DistDir "SHA256SUMS.txt"
+[System.IO.File]::WriteAllText($checksumsPath, ($checksumLines -join "`n") + "`n", $utf8NoBom)
+Write-Host "Created: $checksumsPath" -ForegroundColor Green
 
 Write-Host "`nAll packages generated under $DistDir" -ForegroundColor Green

@@ -2,6 +2,7 @@ using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
 using HunterPie.Lite.Native;
 using HunterPie.Lite.Sync;
+using HunterPie.Lite.Update;
 using System.Diagnostics;
 using System.Drawing;
 using System.Numerics;
@@ -53,7 +54,7 @@ public enum HotkeySlot
 public sealed class DesignSettingsPanel
 {
     public const float PanelWidth = 396f;
-    private const float PanelHeight = 540f;
+    private const float PanelHeight = 612f;
     private const float HeaderHeight = 30f;
     private const float TabBarHeight = 25f;
     private const float SubTabBarHeight = 21f;
@@ -120,6 +121,9 @@ public sealed class DesignSettingsPanel
     private Action _disconnectSync = static () => { };
     private Func<string?> _getClipboard = static () => Win32.TryGetClipboardText();
     private Func<string, bool> _setClipboard = static t => Win32.TrySetClipboardText(t);
+    private Func<UpdateStatusSnapshot> _getUpdateStatus = static () => UpdateStatusSnapshot.CreateIdle(Program.AppVersion);
+    private Action _checkUpdates = static () => { };
+    private Action _applyUpdate = static () => { };
     private SyncTextField _activeTextField = SyncTextField.None;
     private string _editBuffer = string.Empty;
     private string? _syncToastKey;
@@ -216,6 +220,13 @@ public sealed class DesignSettingsPanel
     {
         _reloadHotkeys = reloadHotkeys ?? (static () => true);
         _setCaptureSuspended = setCaptureSuspended ?? (static _ => { });
+    }
+
+    public void ConfigureUpdates(Func<UpdateStatusSnapshot> getStatus, Action checkNow, Action applyNow)
+    {
+        _getUpdateStatus = getStatus ?? (static () => UpdateStatusSnapshot.CreateIdle(Program.AppVersion));
+        _checkUpdates = checkNow ?? (static () => { });
+        _applyUpdate = applyNow ?? (static () => { });
     }
 
     public void ConfigureSync(
@@ -2086,7 +2097,111 @@ public sealed class DesignSettingsPanel
                 res.HealthYellow,
                 DrawTextOptions.Clip
             );
+            cy += 16f;
         }
+        else
+        {
+            cy += 4f;
+        }
+
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SETTINGS_SEC_UPDATES"));
+        cy += SectionHeaderH + 4f;
+
+        DrawToggleRow(ctx, res, x, cy, w, "UPD_AUTO", _loc.UiText("SETTINGS_UPD_AUTO"), _config.Updates.AutoUpdateEnabled, () =>
+        {
+            bool next = !_config.Updates.AutoUpdateEnabled;
+            _config.Updates.AutoUpdateEnabled = next;
+            _config.Updates.AutoInstallWhenIdle = next;
+            _config.Save();
+        }, "TIP_UPD_AUTO_T", "TIP_UPD_AUTO_B");
+        cy += RowH;
+
+        DrawToggleRow(ctx, res, x, cy, w, "UPD_MAPS", _loc.UiText("SETTINGS_UPD_MAPS"), _config.Updates.AutoUpdateMaps, () =>
+        {
+            _config.Updates.AutoUpdateMaps = !_config.Updates.AutoUpdateMaps;
+            _config.Save();
+        }, "TIP_UPD_MAPS_T", "TIP_UPD_MAPS_B");
+        cy += RowH + 1f;
+
+        UpdateStatusSnapshot upd = _getUpdateStatus();
+        (string statusText, ID2D1SolidColorBrush statusBrush, string btnText, bool highlightBtn, bool btnEnabled, Action btnAction) = upd.State switch
+        {
+            UpdateState.Checking => (
+                _loc.UiText("SETTINGS_UPD_CHECKING"),
+                res.TextSecondary,
+                _loc.UiText("SETTINGS_UPD_BTN_CHECKING"),
+                false,
+                false,
+                static () => { }),
+            UpdateState.UpToDate => (
+                string.Format(_loc.UiText("SETTINGS_UPD_UPTODATE"), upd.CurrentVersion),
+                res.HealthGreen,
+                _loc.UiText("SETTINGS_UPD_BTN_CHECK"),
+                false,
+                true,
+                _checkUpdates),
+            UpdateState.Downloading => (
+                string.Format(_loc.UiText("SETTINGS_UPD_DOWNLOADING"), upd.LatestVersion ?? "", upd.DownloadPercent),
+                res.DesignBorder,
+                $"{upd.DownloadPercent}%",
+                false,
+                false,
+                static () => { }),
+            UpdateState.ReadyToApply => (
+                string.Format(_loc.UiText("SETTINGS_UPD_READY"), upd.LatestVersion ?? ""),
+                res.AlmostReadyBorder,
+                string.Format(_loc.UiText("SETTINGS_UPD_BTN_APPLY"), upd.LatestVersion ?? ""),
+                true,
+                true,
+                _applyUpdate),
+            UpdateState.ReadyManualDownload => (
+                string.Format(_loc.UiText("SETTINGS_UPD_MANUAL"), upd.LatestVersion ?? ""),
+                res.AlmostReadyBorder,
+                string.Format(_loc.UiText("SETTINGS_UPD_BTN_DOWNLOAD"), upd.LatestVersion ?? ""),
+                true,
+                true,
+                _applyUpdate),
+            UpdateState.Applying => (
+                string.Format(_loc.UiText("SETTINGS_UPD_APPLYING"), upd.LatestVersion ?? ""),
+                res.DesignBorder,
+                _loc.UiText("SETTINGS_UPD_BTN_CHECKING"),
+                false,
+                false,
+                static () => { }),
+            UpdateState.UpdatedRestarting => (
+                string.Format(_loc.UiText("SETTINGS_UPD_RESTARTING"), upd.LatestVersion ?? ""),
+                res.HealthGreen,
+                _loc.UiText("SETTINGS_UPD_BTN_CHECKING"),
+                false,
+                false,
+                static () => { }),
+            UpdateState.Error => (
+                _loc.UiText("SETTINGS_UPD_ERROR"),
+                res.HealthRed,
+                _loc.UiText("SETTINGS_UPD_BTN_CHECK"),
+                false,
+                true,
+                _checkUpdates),
+            _ => (
+                string.Format(_loc.UiText("SETTINGS_UPD_IDLE"), upd.CurrentVersion),
+                res.TextSecondary,
+                _loc.UiText("SETTINGS_UPD_BTN_CHECK"),
+                false,
+                true,
+                _checkUpdates)
+        };
+
+        float updBtnW = 118f;
+        float updStatusW = w - updBtnW - 4f;
+        ctx.DrawText(statusText, res.BadgeFont, new Rect(x + 2f, cy, updStatusW - 4f, PillH), statusBrush, DrawTextOptions.Clip);
+
+        var updBtnRect = new RectangleF(x + w - updBtnW, cy, updBtnW, PillH);
+        _hitTargets.Add(new HitTarget("UPD_ACT", updBtnRect, btnEnabled ? btnAction : null, "TIP_UPD_ACT_T", "TIP_UPD_ACT_B"));
+        bool updHovered = btnEnabled && _hoveredId == "UPD_ACT";
+        var updRR = new RoundedRectangle(updBtnRect, 4.5f, 4.5f);
+        ctx.FillRoundedRectangle(updRR, highlightBtn ? res.DesignHeaderBg : (updHovered ? res.DesignHeaderBg : res.HeaderBg));
+        ctx.DrawRoundedRectangle(updRR, highlightBtn ? res.AlmostReadyBorder : (updHovered ? res.DesignBorder : res.PanelBorder), (highlightBtn || updHovered) ? 1.2f : 0.9f);
+        ctx.DrawText(btnText, res.BadgeFont, new Rect(updBtnRect.X + 3f, updBtnRect.Y, updBtnRect.Width - 6f, updBtnRect.Height), btnEnabled ? res.TextPrimary : res.TextMuted, DrawTextOptions.Clip);
     }
 
     private void DrawHotkeyCaptureButton(

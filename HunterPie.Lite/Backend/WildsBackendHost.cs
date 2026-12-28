@@ -96,6 +96,7 @@ public sealed class WildsBackendHost : IDisposable
     public OverlaySnapshot LatestSnapshot => _latestSnapshot;
     public RawHuntSnapshot LatestRawSnapshot => _latestRawSnapshot;
     public LocalClientContext? LatestLocalContext => _latestLocalContext;
+    public BackendConnectionState ConnectionState => _connectionState;
     public bool IsDemoMode => _isDemoMode;
 
     public event Action<RawHuntSnapshot, LocalClientContext>? RawSnapshotCaptured;
@@ -220,6 +221,18 @@ public sealed class WildsBackendHost : IDisposable
                 _targetKeyManager?.ClearCompletedOpenWorldMonsters();
         }
         ForceRefreshSnapshot();
+    }
+
+    public void RetryAttachAfterMapUpdate()
+    {
+        lock (_stateLock)
+        {
+            if (_disposed || _currentGameProcess is not null)
+                return;
+        }
+
+        _logger.Info("Retrying Monster Hunter Wilds attach after downloading new address map...");
+        _watcher.Start();
     }
 
     public void ForceRefreshSnapshot()
