@@ -1,3 +1,5 @@
+using HunterPie.Core.Observability.Logging;
+using HunterPie.Lite.Native;
 using SharpGen.Runtime;
 using Vortice.DCommon;
 using Vortice.Direct2D1;
@@ -14,14 +16,17 @@ using D3DFeatureLevel = Vortice.Direct3D.FeatureLevel;
 namespace HunterPie.Lite.Overlay;
 
 /// <summary>
-/// Hardware-accelerated single-surface DirectComposition + DXGI Flip Model + Direct2D1 + DirectWrite host.
-/// Avoids WPF AllowsTransparency GDI redirection and minimizes MPO/DWM overhead for G-Sync + Frame Generation.
+/// Hardware-accelerated single-surface DirectComposition + DXGI FlipDiscard + Direct2D1 + DirectWrite host.
+/// Targets the exact DXGI adapter owning the game's monitor (avoiding cross-adapter copies on iGPU+dGPU PCs),
+/// sets MaximumFrameLatency = 1, uses 2 FlipDiscard buffers, and reports MPO hardware plane availability.
 /// </summary>
 public sealed class DirectCompositionSurface : IDisposable
 {
     private const int DXGI_ERROR_DEVICE_REMOVED = unchecked((int)0x887A0005);
     private const int DXGI_ERROR_DEVICE_RESET = unchecked((int)0x887A0007);
+    private const uint SwapChainBufferCount = 2;
 
+    private readonly ILogger _logger = LoggerFactory.Create();
     private readonly nint _hwnd;
     private ID3D11Device? _d3dDevice;
     private IDXGIDevice? _dxgiDevice;
@@ -41,6 +46,7 @@ public sealed class DirectCompositionSurface : IDisposable
     private int _pixelHeight;
     private float _dpi = 96f;
     private bool _disposed;
+    private bool _loggedDisplayDiagnostics;
 
     public int PixelWidth => _pixelWidth;
     public int PixelHeight => _pixelHeight;
@@ -48,6 +54,8 @@ public sealed class DirectCompositionSurface : IDisposable
     public float DipWidth => _pixelWidth * 96f / _dpi;
     public float DipHeight => _pixelHeight * 96f / _dpi;
     public bool IsInitialized => _d2dContext is not null && _targetBitmap is not null;
+    public string AdapterName { get; private set; } = string.Empty;
+    public bool? SupportsHardwareMpo { get; private set; }
 
     public DirectCompositionSurface(nint hwnd, int pixelWidth, int pixelHeight, float dpi)
     {
@@ -88,7 +96,7 @@ public sealed class DirectCompositionSurface : IDisposable
             _targetBitmap = null;
 
             Result resizeResult = _swapChain.ResizeBuffers(
-                bufferCount: 3,
+                bufferCount: SwapChainBufferCount,
                 width: (uint)_pixelWidth,
                 height: (uint)_pixelHeight,
                 newFormat: Format.B8G8R8A8_UNorm,
@@ -161,26 +169,70 @@ public sealed class DirectCompositionSurface : IDisposable
             D3DFeatureLevel.Level_10_0
         ];
 
+        _dxgiFactory = DXGI.CreateDXGIFactory2<IDXGIFactory2>(false);
+        IDXGIAdapter1? matchedAdapter = TrySelectMonitorAdapter(_dxgiFactory, out string adapterName, out bool? supportsMpo);
+        AdapterName = adapterName;
+        SupportsHardwareMpo = supportsMpo;
+
         try
         {
-            _d3dDevice = D3D11.D3D11CreateDevice(
-                DriverType.Hardware,
-                DeviceCreationFlags.BgraSupport,
-                featureLevels
-            );
+            if (matchedAdapter is not null)
+            {
+                D3D11.D3D11CreateDevice(
+                    matchedAdapter,
+                    DriverType.Unknown,
+                    DeviceCreationFlags.BgraSupport,
+                    featureLevels,
+                    out _d3dDevice
+                ).CheckError();
+            }
+            else
+            {
+                _d3dDevice = D3D11.D3D11CreateDevice(
+                    DriverType.Hardware,
+                    DeviceCreationFlags.BgraSupport,
+                    featureLevels
+                );
+            }
         }
         catch
         {
-            // Fallback to WARP software adapter on headless/virtual machines without DX11 hardware
-            _d3dDevice = D3D11.D3D11CreateDevice(
-                DriverType.Warp,
-                DeviceCreationFlags.BgraSupport,
-                featureLevels
-            );
+            _d3dDevice?.Dispose();
+            _d3dDevice = null;
+            try
+            {
+                _d3dDevice = D3D11.D3D11CreateDevice(
+                    DriverType.Hardware,
+                    DeviceCreationFlags.BgraSupport,
+                    featureLevels
+                );
+            }
+            catch
+            {
+                // Fallback to WARP software adapter on headless/virtual machines without DX11 hardware
+                _d3dDevice = D3D11.D3D11CreateDevice(
+                    DriverType.Warp,
+                    DeviceCreationFlags.BgraSupport,
+                    featureLevels
+                );
+                AdapterName = "WARP Software";
+            }
+        }
+        finally
+        {
+            matchedAdapter?.Dispose();
         }
 
         _dxgiDevice = _d3dDevice!.QueryInterface<IDXGIDevice>();
-        _dxgiFactory = DXGI.CreateDXGIFactory2<IDXGIFactory2>(false);
+        try
+        {
+            using IDXGIDevice1 dxgiDevice1 = _d3dDevice.QueryInterface<IDXGIDevice1>();
+            dxgiDevice1.MaximumFrameLatency = 1;
+        }
+        catch
+        {
+            // Non-critical if adapter does not expose IDXGIDevice1
+        }
 
         var swapChainDesc = new SwapChainDescription1
         {
@@ -190,14 +242,27 @@ public sealed class DirectCompositionSurface : IDisposable
             Stereo = false,
             SampleDescription = new SampleDescription(1, 0),
             BufferUsage = Usage.RenderTargetOutput,
-            BufferCount = 3,
+            BufferCount = SwapChainBufferCount,
             Scaling = Scaling.Stretch,
-            SwapEffect = SwapEffect.FlipSequential,
+            SwapEffect = SwapEffect.FlipDiscard,
             AlphaMode = DXGIAlphaMode.Premultiplied,
             Flags = SwapChainFlags.None
         };
 
         _swapChain = _dxgiFactory.CreateSwapChainForComposition(_dxgiDevice, swapChainDesc);
+
+        if (!_loggedDisplayDiagnostics)
+        {
+            _loggedDisplayDiagnostics = true;
+            string gpuText = string.IsNullOrWhiteSpace(AdapterName) ? "Default Hardware" : AdapterName;
+            string mpoText = SupportsHardwareMpo switch
+            {
+                true => "Supported (MPO active)",
+                false => "Not Supported (single plane — if using DisplayPort + DSC + Frame Generation, disabling DSC or using HDMI 2.1 restores MPO for minimal input lag)",
+                null => "Unknown"
+            };
+            _logger.Info($"Overlay GPU: {gpuText} | SwapChain: FlipDiscard x{SwapChainBufferCount} (MaxLatency=1) | Hardware MPO: {mpoText}");
+        }
 
         _d2dFactory = D2D1.D2D1CreateFactory<ID2D1Factory1>(Vortice.Direct2D1.FactoryType.SingleThreaded);
         _d2dDevice = _d2dFactory.CreateDevice(_dxgiDevice);
@@ -216,6 +281,56 @@ public sealed class DirectCompositionSurface : IDisposable
         _dcompDevice.Commit().CheckError();
 
         _resources = new RenderResources(_d2dFactory, _d2dContext, _dwriteFactory);
+    }
+
+    private IDXGIAdapter1? TrySelectMonitorAdapter(IDXGIFactory2 factory, out string adapterName, out bool? supportsMpo)
+    {
+        adapterName = string.Empty;
+        supportsMpo = null;
+
+        try
+        {
+            nint targetMonitor = Win32.MonitorFromWindow(_hwnd, Win32.MONITOR_DEFAULTTONEAREST);
+            for (uint a = 0; factory.EnumAdapters1(a, out IDXGIAdapter1? adapter).Success && adapter is not null; a++)
+            {
+                bool matched = false;
+                for (uint o = 0; adapter.EnumOutputs(o, out IDXGIOutput? output).Success && output is not null; o++)
+                {
+                    using (output)
+                    {
+                        OutputDescription desc = output.Description;
+                        if (targetMonitor == IntPtr.Zero || desc.Monitor == targetMonitor)
+                        {
+                            matched = true;
+                            try
+                            {
+                                using IDXGIOutput2 output2 = output.QueryInterface<IDXGIOutput2>();
+                                supportsMpo = output2.SupportsOverlays();
+                            }
+                            catch
+                            {
+                                supportsMpo = null;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if (matched)
+                {
+                    adapterName = adapter.Description1.Description?.TrimEnd('\0') ?? string.Empty;
+                    return adapter;
+                }
+
+                adapter.Dispose();
+            }
+        }
+        catch
+        {
+            // Fall back cleanly to default hardware adapter selection
+        }
+
+        return null;
     }
 
     private void BindBackBufferTarget()

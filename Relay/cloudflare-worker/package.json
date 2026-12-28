@@ -1,0 +1,19 @@
+{
+  "name": "hunterpie-lite-relay",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-storage ephemeral WebSocket relay for HunterPie.Lite v2 powered by Cloudflare Durable Objects + WebSocket Hibernation API.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/room.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260301.0",
+    "typescript": "^5.8.0",
+    "wrangler": "^4.0.0"
+  }
+}

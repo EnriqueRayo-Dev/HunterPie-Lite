@@ -1,8 +1,10 @@
+using HunterPie.Core.Observability.Logging;
 using HunterPie.Lite.Backend;
 using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
 using HunterPie.Lite.Native;
 using HunterPie.Lite.Overlay.Widgets;
+using HunterPie.Lite.Sync;
 using System.Diagnostics;
 using System.Drawing;
 using System.Numerics;
@@ -25,12 +27,17 @@ public sealed class OverlayWindow : IDisposable
     private const int HotkeyDesignModeId = 1;
     private const int HotkeyToggleOverlayId = 2;
     private const int HotkeyEscapeDesignId = 3;
+    private const int HotkeyDesignModeAltId = 4;
 
     private const nuint RenderThrottleTimerId = 10;
     private const nuint BoundsSyncTimerId = 11;
 
+    private const double DesignModeForegroundGraceMs = 450.0;
+    private const double HotkeyToggleDebounceMs = 180.0;
+
     private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
 
+    private readonly ILogger _logger = LoggerFactory.Create();
     private readonly LiteConfig _config;
     private readonly LiteLocalizationRepository _localization;
     private readonly WidgetLayoutManager _layout;
@@ -46,6 +53,7 @@ public sealed class OverlayWindow : IDisposable
     private DirectCompositionSurface? _surface;
 
     private OverlaySnapshot _snapshot = OverlaySnapshot.Empty;
+    private SyncStatusSnapshot _syncStatus = SyncStatusSnapshot.Off;
     private bool _designMode;
     private bool _isClickThrough = true;
     private bool _isDirty = true;
@@ -53,6 +61,10 @@ public sealed class OverlayWindow : IDisposable
     private long _lastRenderTimestamp;
     private bool _isVisible;
     private nint _trackedGameHwnd;
+    private uint _trackedGamePid;
+    private long _designModeEnteredTimestamp;
+    private long _lastDesignHotkeyTimestamp;
+    private bool _sawDesignRightButtonDown;
     private Win32.RECT _currentBounds;
     private List<Win32.DisplayMonitorInfo> _monitors = new();
     private Win32.RECT _uiAnchorPixelRect;
@@ -86,6 +98,9 @@ public sealed class OverlayWindow : IDisposable
                     RenderNow();
             },
             isEasterEggActive: () => _arkveldEasterEgg.IsActive);
+        _settingsPanel.ConfigureHotkeys(
+            reloadHotkeys: ReloadHotkeys,
+            setCaptureSuspended: SetHotkeysSuspendedForCapture);
         _wndProcDelegate = WndProc;
         _winEventDelegate = OnWinEvent;
 
@@ -101,13 +116,36 @@ public sealed class OverlayWindow : IDisposable
             Win32.PostMessageW(_hwnd, Win32.WM_OVERLAY_DIRTY, 0, 0);
     }
 
+    public void UpdateSyncStatus(SyncStatusSnapshot status)
+    {
+        SyncStatusSnapshot prev = Interlocked.Exchange(ref _syncStatus, status);
+
+        // Avoid waking DWM with full-screen Present()+Commit() on every 5s ping/pong RTT tick during gameplay:
+        // in-game widgets only render the coarse HOST / SYNC / LOCAL pill (not RTT ms).
+        bool visibleBadgeChanged = _config.Sync.ShowSyncBadge
+            && GetSyncBadgeVisualBucket(prev.State) != GetSyncBadgeVisualBucket(status.State);
+
+        if (_designMode || visibleBadgeChanged)
+            RequestRedraw();
+    }
+
+    private static int GetSyncBadgeVisualBucket(SyncConnectionState state) => state switch
+    {
+        SyncConnectionState.Hosting => 1,
+        SyncConnectionState.ConnectedAsClient => 2,
+        SyncConnectionState.FallbackLocal or SyncConnectionState.Reconnecting => 3,
+        _ => 0
+    };
+
     public void RequestRedraw()
     {
         if (_hwnd != IntPtr.Zero && !_disposed)
             Win32.PostMessageW(_hwnd, Win32.WM_OVERLAY_DIRTY, 0, 0);
     }
 
-    public void SetDesignMode(bool enabled)
+    public void SetDesignMode(bool enabled) => SetDesignMode(enabled, "api");
+
+    internal void SetDesignMode(bool enabled, string reason)
     {
         if (_designMode == enabled)
             return;
@@ -115,25 +153,39 @@ public sealed class OverlayWindow : IDisposable
         _designMode = enabled;
         _configButtonHovered = false;
         _exitButtonHovered = false;
+        _sawDesignRightButtonDown = false;
 
         if (_designMode)
         {
+            _designModeEnteredTimestamp = Stopwatch.GetTimestamp();
             _settingsPanel.IsOpen = true;
             Win32.RegisterHotKey(_hwnd, HotkeyEscapeDesignId, Win32.MOD_NOREPEAT, Win32.VK_ESCAPE);
             // Take true foreground focus away from MH Wilds so Raw Input / DirectInput mouse & keyboard
             // CANNOT reach the game while editing widgets!
             SetClickThrough(false);
             UpdateVisibilityAndBounds();
+            Win32.SetWindowPos(
+                _hwnd,
+                Win32.HWND_TOPMOST,
+                0, 0, 0, 0,
+                Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_SHOWWINDOW
+            );
             Win32.ForceForegroundWindow(_hwnd);
+            _logger.Info($"Design Mode enabled (reason={reason}, trackedGameHwnd=0x{_trackedGameHwnd:X}, gamePid={_trackedGamePid})");
         }
         else
         {
+            if (_settingsPanel.IsCapturingHotkey)
+                _settingsPanel.CancelHotkeyCapture();
+            if (_settingsPanel.IsEditingText)
+                _settingsPanel.CommitActiveTextField();
             Win32.UnregisterHotKey(_hwnd, HotkeyEscapeDesignId);
             bool wasDragging = _layout.OnPointerUp() | _settingsPanel.OnPointerUp();
             if (wasDragging)
                 Win32.ReleaseCapture();
             SetClickThrough(true);
             _config.Save();
+            _logger.Info($"Design Mode disabled (reason={reason})");
 
             // Return foreground focus cleanly back to MH Wilds if our overlay was the active window
             if (_trackedGameHwnd != IntPtr.Zero
@@ -150,7 +202,41 @@ public sealed class OverlayWindow : IDisposable
         RenderNow();
     }
 
-    public void ToggleDesignMode() => SetDesignMode(!_designMode);
+    public void ToggleDesignMode() => SetDesignMode(!_designMode, "toggle");
+
+    internal static bool ShouldAutoExitDesignOnForeground(
+        nint liveFg,
+        nint overlayHwnd,
+        nint trackedGameHwnd,
+        uint liveFgPid,
+        uint ownPid,
+        uint trackedGamePid,
+        string? liveFgClass,
+        double elapsedSinceEnterMs)
+    {
+        if (elapsedSinceEnterMs < DesignModeForegroundGraceMs)
+            return false;
+
+        if (liveFg == IntPtr.Zero || liveFg == overlayHwnd || liveFg == trackedGameHwnd)
+            return false;
+
+        if (liveFgPid != 0 && (liveFgPid == ownPid || (trackedGamePid != 0 && liveFgPid == trackedGamePid)))
+            return false;
+
+        if (!string.IsNullOrEmpty(liveFgClass) && IsTransientShellClass(liveFgClass))
+            return false;
+
+        return true;
+    }
+
+    private static bool IsTransientShellClass(string className) =>
+        className.Equals("Progman", StringComparison.OrdinalIgnoreCase)
+        || className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase)
+        || className.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase)
+        || className.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase)
+        || className.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase)
+        || className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase)
+        || className.Equals("TaskListThumbnailWnd", StringComparison.OrdinalIgnoreCase);
 
     public void ToggleOverlayEnabled()
     {
@@ -247,13 +333,44 @@ public sealed class OverlayWindow : IDisposable
         Win32.SetTimer(_hwnd, BoundsSyncTimerId, 2000, IntPtr.Zero);
     }
 
-    private void RegisterHotkeys()
+    private void RegisterHotkeys() => ReloadHotkeys();
+
+    private void UnregisterGlobalHotkeys()
     {
+        if (_hwnd == IntPtr.Zero)
+            return;
+
+        Win32.UnregisterHotKey(_hwnd, HotkeyDesignModeId);
+        Win32.UnregisterHotKey(_hwnd, HotkeyDesignModeAltId);
+        Win32.UnregisterHotKey(_hwnd, HotkeyToggleOverlayId);
+    }
+
+    private void SetHotkeysSuspendedForCapture(bool suspended)
+    {
+        if (suspended)
+            UnregisterGlobalHotkeys();
+        else
+            ReloadHotkeys();
+    }
+
+    public bool ReloadHotkeys()
+    {
+        if (_hwnd == IntPtr.Zero)
+            return false;
+
+        UnregisterGlobalHotkeys();
+
+        bool allOk = true;
         if (_config.DesignModeVirtualKey != 0)
-            Win32.RegisterHotKey(_hwnd, HotkeyDesignModeId, Win32.MOD_NOREPEAT, _config.DesignModeVirtualKey);
+            allOk &= Win32.RegisterHotKey(_hwnd, HotkeyDesignModeId, _config.DesignModeModifiers | Win32.MOD_NOREPEAT, _config.DesignModeVirtualKey);
+
+        if (_config.DesignModeAltVirtualKey != 0)
+            allOk &= Win32.RegisterHotKey(_hwnd, HotkeyDesignModeAltId, _config.DesignModeAltModifiers | Win32.MOD_NOREPEAT, _config.DesignModeAltVirtualKey);
 
         if (_config.ToggleOverlayVirtualKey != 0)
-            Win32.RegisterHotKey(_hwnd, HotkeyToggleOverlayId, Win32.MOD_NOREPEAT, _config.ToggleOverlayVirtualKey);
+            allOk &= Win32.RegisterHotKey(_hwnd, HotkeyToggleOverlayId, _config.ToggleOverlayModifiers | Win32.MOD_NOREPEAT, _config.ToggleOverlayVirtualKey);
+
+        return allOk;
     }
 
     private void InstallWinEventHooks()
@@ -290,15 +407,14 @@ public sealed class OverlayWindow : IDisposable
         if (eventType == Win32.EVENT_OBJECT_LOCATIONCHANGE && (idObject != 0 || hwnd != _trackedGameHwnd))
             return;
 
-        // If user Alt+Tabs or presses Win key away from the game while in Design Mode, auto-exit Design Mode cleanly
-        // so Windows / other apps are NEVER blocked!
+        // Verify asynchronously on UI thread against live foreground window & grace period so
+        // DX12 focus bounces, stale tray events, or same-PID game windows never kill Design Mode.
         if (eventType == Win32.EVENT_SYSTEM_FOREGROUND
             && _designMode
             && hwnd != IntPtr.Zero
-            && hwnd != _hwnd
-            && hwnd != _trackedGameHwnd)
+            && hwnd != _hwnd)
         {
-            Win32.PostMessageW(_hwnd, Win32.WM_HOTKEY, (nuint)HotkeyEscapeDesignId, 0);
+            Win32.PostMessageW(_hwnd, Win32.WM_DESIGN_FOREGROUND_LOST, 0, hwnd);
             return;
         }
 
@@ -402,6 +518,10 @@ public sealed class OverlayWindow : IDisposable
 
         OverlaySnapshot snap = Volatile.Read(ref _snapshot);
         _trackedGameHwnd = snap.GameWindowHandle;
+        if (_trackedGameHwnd != IntPtr.Zero)
+            Win32.GetWindowThreadProcessId(_trackedGameHwnd, out _trackedGamePid);
+        else
+            _trackedGamePid = 0;
 
         Win32.RECT gameRect = default;
         bool hasTrackedWindow = _trackedGameHwnd != IntPtr.Zero
@@ -580,7 +700,9 @@ public sealed class OverlayWindow : IDisposable
         }
         else if (!isDragging && ShouldShowMonsterWidget(snap) && HasAlmostReadyAilment(snap))
         {
-            uint pulseIntervalMs = (uint)Math.Max(33, 1000 / Math.Clamp(_config.MaxOverlayFps, 10, 60));
+            // Cap almost-ready gold pulse commits to <=12 Hz to minimize DWM/MPO churn under DLSS Frame Generation
+            int pulseFps = Math.Min(12, Math.Clamp(_config.MaxOverlayFps, 10, 60));
+            uint pulseIntervalMs = (uint)Math.Max(80, 1000 / pulseFps);
             Win32.SetTimer(_hwnd, RenderThrottleTimerId, pulseIntervalMs, IntPtr.Zero);
             _renderTimerArmed = true;
             _isDirty = true;
@@ -693,6 +815,8 @@ public sealed class OverlayWindow : IDisposable
             _exitButtonBounds = RectangleF.Empty;
         }
 
+        SyncStatusSnapshot? badgeStatus = _config.Sync.ShowSyncBadge ? Volatile.Read(ref _syncStatus) : null;
+
         // --- Widget 1: Monsters ---
         if (ShouldShowMonsterWidget(snap))
         {
@@ -719,7 +843,8 @@ public sealed class OverlayWindow : IDisposable
                         _layout.HoveredKind == WidgetKind.Monsters || _layout.DraggingKind == WidgetKind.Monsters,
                         _layout.GetActiveOrHoveredResizeEdge(WidgetKind.Monsters),
                         headerAbove,
-                        _config.ShowDecimals
+                        _config.ShowDecimals,
+                        badgeStatus
                     );
                 });
             }
@@ -758,7 +883,8 @@ public sealed class OverlayWindow : IDisposable
                         _layout.HoveredKind == WidgetKind.Damage || _layout.DraggingKind == WidgetKind.Damage,
                         _layout.GetActiveOrHoveredResizeEdge(WidgetKind.Damage),
                         headerAbove,
-                        _config.ShowDecimals
+                        _config.ShowDecimals,
+                        badgeStatus
                     );
                 });
             }
@@ -879,15 +1005,57 @@ public sealed class OverlayWindow : IDisposable
                 }
                 break;
 
+            case Win32.WM_DESIGN_FOREGROUND_LOST when _designMode:
+                {
+                    double elapsedMs = (Stopwatch.GetTimestamp() - _designModeEnteredTimestamp) * TicksToMs;
+                    nint liveFg = Win32.GetForegroundWindow();
+                    Win32.GetWindowThreadProcessId(liveFg, out uint fgPid);
+                    string fgClass = Win32.GetWindowClassName(liveFg);
+                    if (ShouldAutoExitDesignOnForeground(
+                        liveFg,
+                        _hwnd,
+                        _trackedGameHwnd,
+                        fgPid,
+                        (uint)Environment.ProcessId,
+                        _trackedGamePid,
+                        fgClass,
+                        elapsedMs))
+                    {
+                        SetDesignMode(false, $"foreground-changed:{fgClass}:pid={fgPid}");
+                    }
+                    return 0;
+                }
+
             case Win32.WM_HOTKEY:
                 {
                     int id = (int)wParam.ToUInt64();
-                    if (id == HotkeyDesignModeId)
-                        ToggleDesignMode();
+                    if (id is HotkeyDesignModeId or HotkeyDesignModeAltId)
+                    {
+                        long now = Stopwatch.GetTimestamp();
+                        if (_lastDesignHotkeyTimestamp != 0 && (now - _lastDesignHotkeyTimestamp) * TicksToMs < HotkeyToggleDebounceMs)
+                            return 0;
+                        _lastDesignHotkeyTimestamp = now;
+                        SetDesignMode(!_designMode, id == HotkeyDesignModeAltId ? "hotkey-alt" : "hotkey-primary");
+                    }
                     else if (id == HotkeyToggleOverlayId)
                         ToggleOverlayEnabled();
                     else if (id == HotkeyEscapeDesignId && _designMode)
-                        SetDesignMode(false);
+                    {
+                        if (_settingsPanel.IsCapturingHotkey)
+                        {
+                            _settingsPanel.CancelHotkeyCapture();
+                            RenderNow();
+                        }
+                        else if (_settingsPanel.IsEditingText)
+                        {
+                            _settingsPanel.HandleTextKeyDown(Win32.VK_ESCAPE, false);
+                            RenderNow();
+                        }
+                        else
+                        {
+                            SetDesignMode(false, "hotkey-escape");
+                        }
+                    }
                     return 0;
                 }
 
@@ -903,9 +1071,23 @@ public sealed class OverlayWindow : IDisposable
             case Win32.WM_SYSKEYDOWN when _designMode:
                 {
                     uint vk = (uint)wParam.ToUInt64();
+                    if (_settingsPanel.IsCapturingHotkey)
+                    {
+                        _settingsPanel.HandleCapturedKey(vk, Win32.GetCurrentHotkeyModifiers());
+                        RenderNow();
+                        return 0;
+                    }
+
+                    if (_settingsPanel.IsEditingText)
+                    {
+                        _settingsPanel.HandleTextKeyDown(vk, Win32.IsCtrlPressed());
+                        RenderNow();
+                        return 0;
+                    }
+
                     if (vk == Win32.VK_ESCAPE)
                     {
-                        SetDesignMode(false);
+                        SetDesignMode(false, "keydown-escape");
                         return 0;
                     }
 
@@ -969,7 +1151,14 @@ public sealed class OverlayWindow : IDisposable
                 }
 
             case Win32.WM_KEYUP when _designMode:
+                return 0;
+
             case Win32.WM_CHAR when _designMode:
+                if (_settingsPanel.IsEditingText)
+                {
+                    _settingsPanel.HandleChar((char)wParam.ToUInt64());
+                    RenderNow();
+                }
                 return 0;
 
             case Win32.WM_LBUTTONDOWN when _designMode:
@@ -983,7 +1172,7 @@ public sealed class OverlayWindow : IDisposable
 
                     if (_exitButtonBounds.Contains(dx, dy))
                     {
-                        SetDesignMode(false);
+                        SetDesignMode(false, "exit-button");
                         return 0;
                     }
 
@@ -1015,14 +1204,23 @@ public sealed class OverlayWindow : IDisposable
                     return 0;
                 }
 
+            case Win32.WM_RBUTTONDOWN when _designMode:
+                _sawDesignRightButtonDown = true;
+                return 0;
+
             case Win32.WM_RBUTTONUP when _designMode:
                 {
+                    bool sawDown = _sawDesignRightButtonDown;
+                    _sawDesignRightButtonDown = false;
+                    if (!sawDown)
+                        return 0;
+
                     (float dx, float dy) = PixelToDip(Win32.GetXParam(lParam), Win32.GetYParam(lParam));
                     if (_settingsPanel.ContainsPoint(dx, dy))
                         return 0;
 
                     // Convenient quick-exit from Design Mode on right-click outside the settings panel
-                    SetDesignMode(false);
+                    SetDesignMode(false, "right-click");
                     return 0;
                 }
 
@@ -1153,6 +1351,7 @@ public sealed class OverlayWindow : IDisposable
             Win32.KillTimer(_hwnd, RenderThrottleTimerId);
             Win32.KillTimer(_hwnd, BoundsSyncTimerId);
             Win32.UnregisterHotKey(_hwnd, HotkeyDesignModeId);
+            Win32.UnregisterHotKey(_hwnd, HotkeyDesignModeAltId);
             Win32.UnregisterHotKey(_hwnd, HotkeyToggleOverlayId);
             Win32.UnregisterHotKey(_hwnd, HotkeyEscapeDesignId);
         }

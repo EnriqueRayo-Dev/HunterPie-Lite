@@ -147,6 +147,67 @@ public sealed class LiteLocalizationAndConfigTests
             Assert.IsFalse(reloaded3.MonsterOptions.ShowCaptureThreshold);
             Assert.AreEqual(OpenWorldDamageResetMode.ResetImmediatelyOnKill, reloaded3.DamageOptions.OpenWorldResetMode);
 
+            // SyncOptions defaults, sanitization, and JSON round-trip
+            Assert.AreEqual(SyncMode.Off, reloaded3.Sync.Mode);
+            Assert.AreEqual(SyncTransportKind.Relay, reloaded3.Sync.Transport);
+            Assert.AreEqual(SyncOptions.DefaultDirectPort, reloaded3.Sync.DirectPort);
+            Assert.IsTrue(reloaded3.Sync.AutoClaimHost);
+            Assert.IsTrue(reloaded3.Sync.ReceiveMonsters);
+            Assert.IsTrue(reloaded3.Sync.ReceiveDamage);
+            Assert.IsTrue(reloaded3.Sync.ReceiveDeaths);
+            Assert.IsTrue(reloaded3.Sync.ShowSyncBadge);
+
+            reloaded3.Sync.Mode = SyncMode.Auto;
+            reloaded3.Sync.Transport = SyncTransportKind.DirectLan;
+            reloaded3.Sync.RelayUrl = "  wss://relay.example.com/ws  ";
+            reloaded3.Sync.RoomCode = "  MHW-7K4P  ";
+            reloaded3.Sync.DirectHostAddress = "   ";
+            reloaded3.Sync.DirectPort = 99999;
+            reloaded3.Sync.ReceiveDamage = false;
+            reloaded3.Save(tempFile);
+            LiteConfig reloaded4 = LiteConfig.Load(tempFile);
+            Assert.AreEqual(SyncMode.Auto, reloaded4.Sync.Mode);
+            Assert.AreEqual(SyncTransportKind.DirectLan, reloaded4.Sync.Transport);
+            Assert.AreEqual("wss://relay.example.com/ws", reloaded4.Sync.RelayUrl);
+            Assert.AreEqual("MHW-7K4P", reloaded4.Sync.RoomCode);
+            Assert.AreEqual("127.0.0.1", reloaded4.Sync.DirectHostAddress);
+            Assert.AreEqual(65535, reloaded4.Sync.DirectPort);
+            Assert.IsFalse(reloaded4.Sync.ReceiveDamage);
+
+            // Hotkey defaults, sanitization, and JSON round-trip
+            Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_SCROLL, reloaded4.DesignModeVirtualKey);
+            Assert.AreEqual(0u, reloaded4.DesignModeModifiers);
+            Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_D, reloaded4.DesignModeAltVirtualKey);
+            Assert.AreEqual(HunterPie.Lite.Native.Win32.MOD_CONTROL | HunterPie.Lite.Native.Win32.MOD_ALT, reloaded4.DesignModeAltModifiers);
+            Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_F9, reloaded4.ToggleOverlayVirtualKey);
+            Assert.AreEqual(0u, reloaded4.ToggleOverlayModifiers);
+
+            // Mask invalid modifier bits first (while DesignModeVirtualKey is still non-zero)
+            reloaded4.DesignModeModifiers = 0xFF;
+            reloaded4.ToggleOverlayModifiers = 0xFE;
+            reloaded4.Sanitize();
+            Assert.AreEqual(0x07u, reloaded4.DesignModeModifiers);
+            Assert.AreEqual(0x06u, reloaded4.ToggleOverlayModifiers);
+
+            // Prevent both Design keys from being disabled
+            reloaded4.DesignModeVirtualKey = 0;
+            reloaded4.DesignModeAltVirtualKey = 0;
+            reloaded4.Sanitize();
+            Assert.AreEqual(LiteConfig.DefaultDesignModeVirtualKey, reloaded4.DesignModeVirtualKey);
+            Assert.AreEqual(LiteConfig.DefaultDesignModeModifiers, reloaded4.DesignModeModifiers);
+
+            // Deduplicate identical Alt key against Primary
+            reloaded4.DesignModeVirtualKey = HunterPie.Lite.Native.Win32.VK_F8;
+            reloaded4.DesignModeModifiers = 0;
+            reloaded4.DesignModeAltVirtualKey = HunterPie.Lite.Native.Win32.VK_F8;
+            reloaded4.DesignModeAltModifiers = 0;
+            reloaded4.Sanitize();
+            Assert.AreEqual(0u, reloaded4.DesignModeAltVirtualKey);
+            reloaded4.Save(tempFile);
+            LiteConfig reloaded5 = LiteConfig.Load(tempFile);
+            Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_F8, reloaded5.DesignModeVirtualKey);
+            Assert.AreEqual(0u, reloaded5.DesignModeAltVirtualKey);
+
             // Verify MHWildsMonsterTargetKeyManager open-world completion exclusion & quest target overlap
             var keyMgr = new HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Enemy.MHWildsMonsterTargetKeyManager();
             keyMgr.AddMonster(101);
@@ -378,5 +439,82 @@ public sealed class LiteLocalizationAndConfigTests
         Assert.AreEqual(oyNorm, oyDes, 0.01f);
         // Clicking floating header above body (Y = 120 - 12 = 108) still hits Monsters for dragging
         Assert.AreEqual((WidgetKind.Monsters, WidgetDragMode.Move), layout.HitTestWithMode(560f, 108f));
+    }
+
+    [TestMethod]
+    public void Hotkeys_FormatValidateAndCaptureInSettingsPanel()
+    {
+        // FormatHotkey checks
+        Assert.AreEqual("ScrollLock", HunterPie.Lite.Native.Win32.FormatHotkey(HunterPie.Lite.Native.Win32.VK_SCROLL, 0));
+        Assert.AreEqual("Ctrl+Alt+D", HunterPie.Lite.Native.Win32.FormatHotkey(HunterPie.Lite.Native.Win32.VK_D, HunterPie.Lite.Native.Win32.MOD_CONTROL | HunterPie.Lite.Native.Win32.MOD_ALT));
+        Assert.AreEqual("F8", HunterPie.Lite.Native.Win32.FormatHotkey(HunterPie.Lite.Native.Win32.VK_F8, 0));
+        Assert.AreEqual("Insert", HunterPie.Lite.Native.Win32.FormatHotkey(HunterPie.Lite.Native.Win32.VK_INSERT, 0));
+        Assert.AreEqual("Ctrl+Shift+M", HunterPie.Lite.Native.Win32.FormatHotkey('M', HunterPie.Lite.Native.Win32.MOD_CONTROL | HunterPie.Lite.Native.Win32.MOD_SHIFT));
+        Assert.AreEqual("Num 0", HunterPie.Lite.Native.Win32.FormatHotkey(HunterPie.Lite.Native.Win32.VK_NUMPAD0, 0));
+
+        // IsAllowedHotkey checks
+        Assert.IsTrue(HunterPie.Lite.Native.Win32.IsAllowedHotkey(HunterPie.Lite.Native.Win32.VK_F8, 0));
+        Assert.IsTrue(HunterPie.Lite.Native.Win32.IsAllowedHotkey(HunterPie.Lite.Native.Win32.VK_SCROLL, 0));
+        Assert.IsTrue(HunterPie.Lite.Native.Win32.IsAllowedHotkey(HunterPie.Lite.Native.Win32.VK_INSERT, 0));
+        Assert.IsTrue(HunterPie.Lite.Native.Win32.IsAllowedHotkey(HunterPie.Lite.Native.Win32.VK_PAUSE, 0));
+        Assert.IsTrue(HunterPie.Lite.Native.Win32.IsAllowedHotkey(HunterPie.Lite.Native.Win32.VK_D, HunterPie.Lite.Native.Win32.MOD_CONTROL | HunterPie.Lite.Native.Win32.MOD_ALT));
+        Assert.IsTrue(HunterPie.Lite.Native.Win32.IsAllowedHotkey('M', HunterPie.Lite.Native.Win32.MOD_CONTROL | HunterPie.Lite.Native.Win32.MOD_SHIFT));
+        Assert.IsFalse(HunterPie.Lite.Native.Win32.IsAllowedHotkey('W', 0));
+        Assert.IsFalse(HunterPie.Lite.Native.Win32.IsAllowedHotkey(0x20, 0)); // Space
+        Assert.IsFalse(HunterPie.Lite.Native.Win32.IsAllowedHotkey('W', HunterPie.Lite.Native.Win32.MOD_SHIFT));
+        Assert.IsFalse(HunterPie.Lite.Native.Win32.IsAllowedHotkey((uint)HunterPie.Lite.Native.Win32.VK_CONTROL, HunterPie.Lite.Native.Win32.MOD_CONTROL));
+        Assert.IsFalse(HunterPie.Lite.Native.Win32.IsAllowedHotkey(HunterPie.Lite.Native.Win32.VK_ESCAPE, 0));
+
+        // DesignSettingsPanel capture lifecycle
+        var cfg = new LiteConfig();
+        var repo = new LiteLocalizationRepository("es-mx.xml", GetLanguagesDir());
+        var panel = new HunterPie.Lite.Overlay.Widgets.DesignSettingsPanel(cfg, repo);
+
+        bool allowReload = true;
+        int reloadCalls = 0;
+        int suspendTrue = 0;
+        int suspendFalse = 0;
+        panel.ConfigureHotkeys(
+            reloadHotkeys: () => { reloadCalls++; return allowReload; },
+            setCaptureSuspended: suspended => { if (suspended) suspendTrue++; else suspendFalse++; });
+
+        // Valid rebind to F8
+        panel.BeginHotkeyCapture(HunterPie.Lite.Overlay.Widgets.HotkeySlot.DesignPrimary);
+        Assert.IsTrue(panel.IsCapturingHotkey);
+        Assert.AreEqual(1, suspendTrue);
+        Assert.IsTrue(panel.HandleCapturedKey(HunterPie.Lite.Native.Win32.VK_F8, 0));
+        Assert.IsFalse(panel.IsCapturingHotkey);
+        Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_F8, cfg.DesignModeVirtualKey);
+        Assert.IsNull(panel.HotkeyFeedbackKey);
+        Assert.AreEqual(1, reloadCalls);
+
+        // Reject bare 'W' with feedback
+        panel.BeginHotkeyCapture(HunterPie.Lite.Overlay.Widgets.HotkeySlot.DesignPrimary);
+        Assert.IsTrue(panel.HandleCapturedKey('W', 0));
+        Assert.IsFalse(panel.IsCapturingHotkey);
+        Assert.AreEqual("SETTINGS_HK_INVALID", panel.HotkeyFeedbackKey);
+        Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_F8, cfg.DesignModeVirtualKey);
+
+        // Reject conflict with ToggleOverlay (F9)
+        panel.BeginHotkeyCapture(HunterPie.Lite.Overlay.Widgets.HotkeySlot.DesignPrimary);
+        Assert.IsTrue(panel.HandleCapturedKey(HunterPie.Lite.Native.Win32.VK_F9, 0));
+        Assert.IsFalse(panel.IsCapturingHotkey);
+        Assert.AreEqual("SETTINGS_HK_CONFLICT", panel.HotkeyFeedbackKey);
+        Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_F8, cfg.DesignModeVirtualKey);
+
+        // Rollback when OS rejects hotkey (already in use)
+        allowReload = false;
+        panel.BeginHotkeyCapture(HunterPie.Lite.Overlay.Widgets.HotkeySlot.DesignPrimary);
+        Assert.IsTrue(panel.HandleCapturedKey(HunterPie.Lite.Native.Win32.VK_INSERT, 0));
+        Assert.AreEqual("SETTINGS_HK_IN_USE", panel.HotkeyFeedbackKey);
+        Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_F8, cfg.DesignModeVirtualKey, "Must roll back on RegisterHotKey failure.");
+
+        // Esc cancels capture cleanly without changing config
+        allowReload = true;
+        panel.BeginHotkeyCapture(HunterPie.Lite.Overlay.Widgets.HotkeySlot.DesignAlt);
+        Assert.IsTrue(panel.HandleCapturedKey(HunterPie.Lite.Native.Win32.VK_ESCAPE, 0));
+        Assert.IsFalse(panel.IsCapturingHotkey);
+        Assert.AreEqual(HunterPie.Lite.Native.Win32.VK_D, cfg.DesignModeAltVirtualKey);
+        Assert.IsTrue(suspendFalse >= 3);
     }
 }

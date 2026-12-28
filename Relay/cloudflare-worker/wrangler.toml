@@ -1,0 +1,28 @@
+name = "sync"
+main = "src/index.ts"
+compatibility_date = "2026-03-01"
+
+[durable_objects]
+bindings = [
+  { name = "SYNC_ROOMS", class_name = "SyncRoom" }
+]
+
+# Uses new_sqlite_classes so Durable Objects + WebSocket Hibernation run on the Cloudflare Workers FREE plan ($0).
+# Zero SQLite writes are executed: all room state is strictly ephemeral in RAM / WebSocket attachments.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncRoom"]
+
+# Optional private access token (do NOT commit real secrets here):
+#   npx wrangler secret put RELAY_TOKEN
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 0.1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.05

@@ -39,6 +39,7 @@ internal static class Win32
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_RBUTTONDOWN = 0x0204;
     public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_MOUSEWHEEL = 0x020A;
     public const uint WM_USER = 0x0400;
@@ -46,6 +47,7 @@ internal static class Win32
     public const uint WM_OVERLAY_DIRTY = WM_USER + 102;
     public const uint WM_GAME_BOUNDS_CHANGED = WM_USER + 103;
     public const uint WM_APP_EXIT = WM_USER + 104;
+    public const uint WM_DESIGN_FOREGROUND_LOST = WM_USER + 105;
 
     public const int HTTRANSPARENT = -1;
     public const int HTCLIENT = 1;
@@ -65,17 +67,51 @@ internal static class Win32
     public const int SW_SHOWNOACTIVATE = 4;
 
     // Virtual Keys & Modifiers
+    public const uint VK_BACK = 0x08;
+    public const uint VK_RETURN = 0x0D;
     public const int VK_SHIFT = 0x10;
     public const int VK_CONTROL = 0x11;
+    public const int VK_MENU = 0x12;
+    public const uint VK_PAUSE = 0x13;
     public const uint VK_ESCAPE = 0x1B;
+    public const uint VK_PRIOR = 0x21;
+    public const uint VK_NEXT = 0x22;
+    public const uint VK_END = 0x23;
+    public const uint VK_HOME = 0x24;
     public const uint VK_LEFT = 0x25;
     public const uint VK_UP = 0x26;
     public const uint VK_RIGHT = 0x27;
     public const uint VK_DOWN = 0x28;
+    public const uint VK_INSERT = 0x2D;
+    public const uint VK_DELETE = 0x2E;
+    public const uint VK_C = 0x43;
+    public const uint VK_D = 0x44;
+    public const uint VK_V = 0x56;
+    public const uint CF_UNICODETEXT = 13;
+    public const uint GMEM_MOVEABLE = 0x0002;
+    public const uint VK_LWIN = 0x5B;
+    public const uint VK_RWIN = 0x5C;
+    public const uint VK_NUMPAD0 = 0x60;
+    public const uint VK_NUMPAD9 = 0x69;
+    public const uint VK_MULTIPLY = 0x6A;
     public const uint VK_ADD = 0x6B;
     public const uint VK_SUBTRACT = 0x6D;
+    public const uint VK_DECIMAL = 0x6E;
+    public const uint VK_DIVIDE = 0x6F;
+    public const uint VK_F1 = 0x70;
+    public const uint VK_F8 = 0x77;
+    public const uint VK_F9 = 0x78;
+    public const uint VK_F24 = 0x87;
+    public const uint VK_SCROLL = 0x91;
+    public const uint VK_LSHIFT = 0xA0;
+    public const uint VK_RMENU = 0xA5;
     public const uint VK_OEM_PLUS = 0xBB;
     public const uint VK_OEM_MINUS = 0xBD;
+    public const uint VK_OEM_3 = 0xC0;
+    public const uint MOD_ALT = 0x0001;
+    public const uint MOD_CONTROL = 0x0002;
+    public const uint MOD_SHIFT = 0x0004;
+    public const uint MOD_VALID_MASK = 0x0007;
     public const uint MOD_NOREPEAT = 0x4000;
 
     // WinEventHook
@@ -333,6 +369,19 @@ internal static class Win32
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassNameW(nint hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+
+    public static string GetWindowClassName(nint hwnd)
+    {
+        if (hwnd == IntPtr.Zero)
+            return string.Empty;
+
+        var sb = new System.Text.StringBuilder(128);
+        int len = GetClassNameW(hwnd, sb, sb.Capacity);
+        return len > 0 ? sb.ToString(0, len) : string.Empty;
+    }
+
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
 
@@ -455,6 +504,135 @@ internal static class Win32
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern bool Shell_NotifyIconW(uint dwMessage, ref NOTIFYICONDATAW lpData);
 
+    // Clipboard (CF_UNICODETEXT)
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool OpenClipboard(nint hWndNewOwner);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool EmptyClipboard();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint GetClipboardData(uint uFormat);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern nint SetClipboardData(uint uFormat, nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalLock(nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GlobalUnlock(nint hMem);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint GlobalFree(nint hMem);
+
+    public static string? TryGetClipboardText(nint ownerHwnd = 0)
+    {
+        try
+        {
+            if (!OpenClipboard(ownerHwnd))
+                return null;
+
+            try
+            {
+                nint hData = GetClipboardData(CF_UNICODETEXT);
+                if (hData == IntPtr.Zero)
+                    return null;
+
+                nint pData = GlobalLock(hData);
+                if (pData == IntPtr.Zero)
+                    return null;
+
+                try
+                {
+                    string? text = Marshal.PtrToStringUni(pData);
+                    if (string.IsNullOrEmpty(text))
+                        return null;
+                    return text.Length > 512 ? text[..512] : text;
+                }
+                finally
+                {
+                    GlobalUnlock(hData);
+                }
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static bool TrySetClipboardText(string text, nint ownerHwnd = 0)
+    {
+        if (text is null)
+            return false;
+
+        try
+        {
+            if (!OpenClipboard(ownerHwnd))
+                return false;
+
+            try
+            {
+                if (!EmptyClipboard())
+                    return false;
+
+                int byteCount = (text.Length + 1) * sizeof(char);
+                nint hGlobal = GlobalAlloc(GMEM_MOVEABLE, (nuint)byteCount);
+                if (hGlobal == IntPtr.Zero)
+                    return false;
+
+                nint pGlobal = GlobalLock(hGlobal);
+                if (pGlobal == IntPtr.Zero)
+                {
+                    GlobalFree(hGlobal);
+                    return false;
+                }
+
+                try
+                {
+                    unsafe
+                    {
+                        fixed (char* src = text)
+                            Buffer.MemoryCopy(src, (void*)pGlobal, byteCount, text.Length * sizeof(char));
+                        *((char*)pGlobal + text.Length) = '\0';
+                    }
+                }
+                finally
+                {
+                    GlobalUnlock(hGlobal);
+                }
+
+                // Ownership transfers to Windows when SetClipboardData succeeds; free ONLY on failure.
+                if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
+                {
+                    GlobalFree(hGlobal);
+                    return false;
+                }
+
+                return true;
+            }
+            finally
+            {
+                CloseClipboard();
+            }
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     // WinMM asynchronous WAV audio playback (zero external dependencies)
     public const uint SND_ASYNC = 0x0001;
     public const uint SND_NODEFAULT = 0x0002;
@@ -493,6 +671,72 @@ internal static class Win32
     public static int GetWheelDelta(nuint wParam) => (short)((wParam.ToUInt64() >> 16) & 0xFFFF);
     public static bool IsCtrlPressed() => (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     public static bool IsShiftPressed() => (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    public static bool IsAltPressed() => (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+
+    public static uint GetCurrentHotkeyModifiers()
+    {
+        uint mods = 0;
+        if (IsAltPressed()) mods |= MOD_ALT;
+        if (IsCtrlPressed()) mods |= MOD_CONTROL;
+        if (IsShiftPressed()) mods |= MOD_SHIFT;
+        return mods;
+    }
+
+    public static bool IsModifierVirtualKey(uint vk) =>
+        vk is VK_SHIFT or VK_CONTROL or VK_MENU or VK_LWIN or VK_RWIN
+        || (vk >= VK_LSHIFT && vk <= VK_RMENU);
+
+    public static bool IsAllowedHotkey(uint vk, uint modifiers)
+    {
+        if (vk == 0 || vk <= 0x06 || vk == VK_ESCAPE || IsModifierVirtualKey(vk))
+            return false;
+
+        bool isBareSafeKey = (vk >= VK_F1 && vk <= VK_F24)
+            || vk is VK_SCROLL or VK_PAUSE or VK_INSERT or VK_DELETE or VK_HOME or VK_END or VK_PRIOR or VK_NEXT or VK_OEM_3
+            || (vk >= VK_NUMPAD0 && vk <= VK_DIVIDE);
+
+        if (isBareSafeKey)
+            return true;
+
+        // Letters, digits, and standard keys require Ctrl or Alt so gameplay movement/typing is never broken.
+        return (modifiers & (MOD_CONTROL | MOD_ALT)) != 0;
+    }
+
+    public static string FormatHotkey(uint vk, uint modifiers)
+    {
+        if (vk == 0)
+            return string.Empty;
+
+        string keyName = vk switch
+        {
+            VK_SCROLL => "ScrollLock",
+            VK_PAUSE => "Pause",
+            VK_INSERT => "Insert",
+            VK_DELETE => "Delete",
+            VK_HOME => "Home",
+            VK_END => "End",
+            VK_PRIOR => "PgUp",
+            VK_NEXT => "PgDn",
+            VK_MULTIPLY => "Num *",
+            VK_ADD => "Num +",
+            VK_SUBTRACT => "Num -",
+            VK_DECIMAL => "Num .",
+            VK_DIVIDE => "Num /",
+            VK_OEM_3 => "~",
+            >= VK_F1 and <= VK_F24 => $"F{vk - VK_F1 + 1}",
+            >= VK_NUMPAD0 and <= VK_NUMPAD9 => $"Num {vk - VK_NUMPAD0}",
+            >= 0x30 and <= 0x39 => ((char)vk).ToString(),
+            >= 0x41 and <= 0x5A => ((char)vk).ToString(),
+            _ => $"Key 0x{vk:X2}"
+        };
+
+        var sb = new System.Text.StringBuilder(24);
+        if ((modifiers & MOD_CONTROL) != 0) sb.Append("Ctrl+");
+        if ((modifiers & MOD_ALT) != 0) sb.Append("Alt+");
+        if ((modifiers & MOD_SHIFT) != 0) sb.Append("Shift+");
+        sb.Append(keyName);
+        return sb.ToString();
+    }
 
     public static uint GetMonitorDpi(nint hMonitor)
     {

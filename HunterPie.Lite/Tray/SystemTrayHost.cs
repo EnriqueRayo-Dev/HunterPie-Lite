@@ -3,6 +3,7 @@ using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
 using HunterPie.Lite.Native;
 using HunterPie.Lite.Overlay;
+using HunterPie.Lite.Sync;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -22,6 +23,8 @@ public sealed class SystemTrayHost : IDisposable
     private const uint CmdDemoMode = 1003;
     private const uint CmdOpenLog = 1004;
     private const uint CmdExit = 1005;
+    private const uint CmdCopyRoom = 1006;
+    private const uint CmdDisconnectSync = 1007;
 
     private readonly OverlayWindow _window;
     private readonly WildsBackendHost _backend;
@@ -34,6 +37,9 @@ public sealed class SystemTrayHost : IDisposable
     private bool _iconAdded;
     private BackendConnectionState _state = BackendConnectionState.Waiting;
     private string _statusDetail = string.Empty;
+    private SyncStatusSnapshot _syncStatus = SyncStatusSnapshot.Off;
+    private Action _copyRoomCode = static () => { };
+    private Action _disconnectSync = static () => { };
     private bool _disposed;
 
     public SystemTrayHost(
@@ -57,6 +63,18 @@ public sealed class SystemTrayHost : IDisposable
     }
 
     public void RefreshStatusTooltip() => UpdateTooltipAndBalloon();
+
+    public void ConfigureSyncActions(Action copyRoomCode, Action disconnectSync)
+    {
+        _copyRoomCode = copyRoomCode ?? (static () => { });
+        _disconnectSync = disconnectSync ?? (static () => { });
+    }
+
+    public void UpdateSyncStatus(SyncStatusSnapshot status)
+    {
+        _syncStatus = status;
+        UpdateTooltipAndBalloon();
+    }
 
     public static void OpenShellFile(string path)
     {
@@ -165,9 +183,31 @@ public sealed class SystemTrayHost : IDisposable
             Win32.AppendMenuW(menu, Win32.MF_STRING | Win32.MF_GRAYED, 0, GetStatusLine());
             Win32.AppendMenuW(menu, Win32.MF_SEPARATOR, 0, null);
 
-            Win32.AppendMenuW(menu, Win32.MF_STRING | (_window.IsDesignMode ? Win32.MF_CHECKED : Win32.MF_UNCHECKED), CmdDesignMode, _loc.UiText("TRAY_DESIGN_MODE"));
-            Win32.AppendMenuW(menu, Win32.MF_STRING | (_config.OverlayEnabled ? Win32.MF_CHECKED : Win32.MF_UNCHECKED), CmdShowOverlay, _loc.UiText("TRAY_SHOW_OVERLAY"));
+            string designPri = Win32.FormatHotkey(_config.DesignModeVirtualKey, _config.DesignModeModifiers);
+            string designAlt = Win32.FormatHotkey(_config.DesignModeAltVirtualKey, _config.DesignModeAltModifiers);
+            string designKeys = (designPri.Length > 0, designAlt.Length > 0) switch
+            {
+                (true, true) => $"{designPri} / {designAlt}",
+                (true, false) => designPri,
+                (false, true) => designAlt,
+                _ => "ScrollLock"
+            };
+            string toggleKey = Win32.FormatHotkey(_config.ToggleOverlayVirtualKey, _config.ToggleOverlayModifiers);
+            string designLabel = $"{_loc.UiText("TRAY_DESIGN_MODE_BASE")} ({designKeys})";
+            string toggleLabel = toggleKey.Length > 0
+                ? $"{_loc.UiText("TRAY_SHOW_OVERLAY_BASE")} ({toggleKey})"
+                : _loc.UiText("TRAY_SHOW_OVERLAY_BASE");
+
+            Win32.AppendMenuW(menu, Win32.MF_STRING | (_window.IsDesignMode ? Win32.MF_CHECKED : Win32.MF_UNCHECKED), CmdDesignMode, designLabel);
+            Win32.AppendMenuW(menu, Win32.MF_STRING | (_config.OverlayEnabled ? Win32.MF_CHECKED : Win32.MF_UNCHECKED), CmdShowOverlay, toggleLabel);
             Win32.AppendMenuW(menu, Win32.MF_STRING | (_backend.IsDemoMode ? Win32.MF_CHECKED : Win32.MF_UNCHECKED), CmdDemoMode, _loc.UiText("TRAY_DEMO_MODE"));
+            if (_syncStatus.State != SyncConnectionState.Off)
+            {
+                Win32.AppendMenuW(menu, Win32.MF_SEPARATOR, 0, null);
+                if (!string.IsNullOrEmpty(_syncStatus.ActiveRoomId))
+                    Win32.AppendMenuW(menu, Win32.MF_STRING, CmdCopyRoom, $"{_loc.UiText("TRAY_SYNC_COPY")} ({_syncStatus.ActiveRoomId})");
+                Win32.AppendMenuW(menu, Win32.MF_STRING, CmdDisconnectSync, _loc.UiText("TRAY_SYNC_DISCONNECT"));
+            }
             Win32.AppendMenuW(menu, Win32.MF_SEPARATOR, 0, null);
 
             Win32.AppendMenuW(menu, Win32.MF_STRING, CmdOpenLog, _loc.UiText("TRAY_OPEN_LOG"));
@@ -211,6 +251,14 @@ public sealed class SystemTrayHost : IDisposable
                 _window.RequestRedraw();
                 return;
 
+            case CmdCopyRoom:
+                _copyRoomCode();
+                return;
+
+            case CmdDisconnectSync:
+                _disconnectSync();
+                return;
+
             case CmdOpenLog:
                 OpenShellFile(_logPath);
                 return;
@@ -221,14 +269,28 @@ public sealed class SystemTrayHost : IDisposable
         }
     }
 
-    private string GetStatusLine() => _state switch
+    private string GetStatusLine()
     {
-        BackendConnectionState.Attached => $"v{Program.AppVersion} • {_loc.UiText("STATUS_ATTACHED")} (v{_statusDetail})",
-        BackendConnectionState.Demo => $"v{Program.AppVersion} • {_loc.UiText("DEMO_MODE_TAG")}",
-        BackendConnectionState.AccessDenied => $"v{Program.AppVersion} • {_loc.UiText("STATUS_ADMIN_NEEDED")}",
-        BackendConnectionState.UnsupportedPatch => $"v{Program.AppVersion} • {_loc.UiText("STATUS_UNSUPPORTED_PATCH")} (v{_statusDetail})",
-        _ => $"v{Program.AppVersion} • {_loc.UiText("STATUS_WAITING")}"
-    };
+        string baseLine = _state switch
+        {
+            BackendConnectionState.Attached => $"v{Program.AppVersion} • {_loc.UiText("STATUS_ATTACHED")} (v{_statusDetail})",
+            BackendConnectionState.Demo => $"v{Program.AppVersion} • {_loc.UiText("DEMO_MODE_TAG")}",
+            BackendConnectionState.AccessDenied => $"v{Program.AppVersion} • {_loc.UiText("STATUS_ADMIN_NEEDED")}",
+            BackendConnectionState.UnsupportedPatch => $"v{Program.AppVersion} • {_loc.UiText("STATUS_UNSUPPORTED_PATCH")} (v{_statusDetail})",
+            _ => $"v{Program.AppVersion} • {_loc.UiText("STATUS_WAITING")}"
+        };
+
+        string syncSuffix = _syncStatus.State switch
+        {
+            SyncConnectionState.Hosting => $" • Host {_syncStatus.ActiveRoomId} ({Math.Max(1, _syncStatus.PeerCount)}/{SyncProtocol.MaxPeersPerRoom})",
+            SyncConnectionState.ConnectedAsClient => $" • Sync ({_syncStatus.RttMs}ms)",
+            SyncConnectionState.FallbackLocal => " • Fallback local",
+            SyncConnectionState.Reconnecting => " • Reconnecting...",
+            _ => string.Empty
+        };
+
+        return baseLine + syncSuffix;
+    }
 
     private string GetStatusTooltip() => $"HunterPie.Lite {GetStatusLine()}";
 

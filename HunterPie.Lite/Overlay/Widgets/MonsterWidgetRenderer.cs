@@ -2,6 +2,7 @@ using HunterPie.Core.Game.Enums;
 using HunterPie.Lite.Backend;
 using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
+using HunterPie.Lite.Sync;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -84,7 +85,8 @@ public static class MonsterWidgetRenderer
         bool isHovered,
         WidgetDragMode activeResizeEdge = WidgetDragMode.None,
         bool designHeaderAbove = true,
-        bool showDecimals = true)
+        bool showDecimals = true,
+        SyncStatusSnapshot? syncStatus = null)
     {
         (float width, float height) = Measure(monsters, options, placement, designMode);
         if (width <= 0f || height <= 0f)
@@ -96,7 +98,7 @@ public static class MonsterWidgetRenderer
         if (monsters.Count == 0)
         {
             MonsterSnapshot preview = CreatePreviewMonster(loc, options);
-            DrawMonsterCard(ctx, res, loc, preview, options, cardWidth, pillCols, 0f, 0f, showDecimals);
+            DrawMonsterCard(ctx, res, loc, preview, options, cardWidth, pillCols, 0f, 0f, showDecimals, syncStatus);
         }
         else
         {
@@ -104,7 +106,7 @@ public static class MonsterWidgetRenderer
             for (int i = 0; i < visibleCards; i++)
             {
                 float cardX = i * (cardWidth + CardGap);
-                DrawMonsterCard(ctx, res, loc, monsters[i], options, cardWidth, pillCols, cardX, 0f, showDecimals);
+                DrawMonsterCard(ctx, res, loc, monsters[i], options, cardWidth, pillCols, cardX, 0f, showDecimals, i == 0 ? syncStatus : null);
             }
         }
 
@@ -218,7 +220,8 @@ public static class MonsterWidgetRenderer
         int pillCols,
         float x,
         float y,
-        bool showDecimals)
+        bool showDecimals,
+        SyncStatusSnapshot? syncStatus = null)
     {
         float cardH = MeasureCardHeight(m, options, pillCols);
         var panelRect = new RoundedRectangle(new RectangleF(x, y, cardWidth, cardH), 7f, 7f);
@@ -267,15 +270,32 @@ public static class MonsterWidgetRenderer
         }
 
         float badgeWidthUsed = 0f;
+        if (syncStatus is { State: SyncConnectionState.Hosting or SyncConnectionState.ConnectedAsClient or SyncConnectionState.FallbackLocal or SyncConnectionState.Reconnecting } st)
+        {
+            (string stText, ID2D1SolidColorBrush stBg, ID2D1SolidColorBrush stFg) = st.State switch
+            {
+                SyncConnectionState.Hosting => ("HOST", res.HealthGreen, res.TrackBg),
+                SyncConnectionState.ConnectedAsClient => ("SYNC", res.CaptureMarker, res.TrackBg),
+                _ => ("LOCAL", res.HealthYellow, res.TrackBg)
+            };
+            float bw = 38f;
+            float bx = x + cardWidth - Padding - bw;
+            var stRect = new RoundedRectangle(new RectangleF(bx, cursorY + 1f, bw, 16f), 4f, 4f);
+            ctx.FillRoundedRectangle(stRect, stBg);
+            ctx.DrawText(stText, res.BadgeFont, new Rect(bx, cursorY + 1f, bw, 16f), stFg, DrawTextOptions.Clip);
+            badgeWidthUsed += bw + 5f;
+        }
+
         if (options.ShowEnrage && m.IsEnraged)
         {
             string enrageText = m.EnrageTimer > 0.5f
                 ? $"{loc.UiText("ENRAGED")} {m.EnrageTimer.ToString("0", Inv)}s"
                 : loc.UiText("ENRAGED");
             float bw = 74f;
-            var badgeRect = new RoundedRectangle(new RectangleF(x + cardWidth - Padding - bw, cursorY, bw, 18f), 4f, 4f);
+            float bx = x + cardWidth - Padding - badgeWidthUsed - bw;
+            var badgeRect = new RoundedRectangle(new RectangleF(bx, cursorY, bw, 18f), 4f, 4f);
             ctx.FillRoundedRectangle(badgeRect, res.EnrageAccent);
-            ctx.DrawText(enrageText, res.BadgeFont, new Rect(x + cardWidth - Padding - bw, cursorY, bw, 18f), res.TextPrimary, DrawTextOptions.Clip);
+            ctx.DrawText(enrageText, res.BadgeFont, new Rect(bx, cursorY, bw, 18f), res.TextPrimary, DrawTextOptions.Clip);
             badgeWidthUsed += bw + 6f;
         }
 
@@ -732,21 +752,12 @@ public static class MonsterWidgetRenderer
             int hitsLeft = ail.EstimatedHitsRemaining;
             if (hitsLeft > 0)
             {
-                string prefix = ail.IsEstimatedHitCount ? "~" : string.Empty;
+                string prefix = (ail.IsEstimatedHitCount || ail.Id == "AILMENT_POWERCLASH") ? "~" : string.Empty;
                 string hitText = hitsLeft == 1
                     ? $"{prefix}{loc.UiText("HIT_LEFT_ONE")}"
                     : $"{prefix}{string.Format(Inv, loc.UiText("HITS_LEFT_FMT"), hitsLeft)}";
                 return $"{hitText}{countSuffix}";
             }
-            if (hasBuildup)
-                return $"{ail.BuildUp.ToString("#,##0", Inv)}/{ail.MaxBuildUp.ToString("#,##0", Inv)}{countSuffix}";
-            if (ail.Counter > 0)
-                return isRealCap
-                    ? $"x{ail.Counter} (MAX)"
-                    : (ail.MaxBuildUp > 0.5f
-                        ? $"0/{ail.MaxBuildUp.ToString("#,##0", Inv)}{countSuffix}"
-                        : countOnly);
-            return ail.MaxBuildUp > 0.5f ? $"0/{ail.MaxBuildUp.ToString("#,##0", Inv)}" : "0";
         }
 
         float pct = ail.MaxBuildUp > 0.5f ? Math.Clamp((ail.BuildUp / ail.MaxBuildUp) * 100f, 0f, 100f) : 0f;

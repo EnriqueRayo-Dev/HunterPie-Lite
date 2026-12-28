@@ -51,6 +51,8 @@ public sealed class MHWildsPlayer(
     ILocalizationRepository localizationRepository) : CommonPlayer(process, scanService)
 {
     private const int MAX_DAMAGE_HISTORY_SIZE = 100;
+    /// <summary>When true (set by HunterPie.Lite), skips per-member affinity/raw/elemental decryptions unused by Lite widgets.</summary>
+    internal static bool SkipPartyMemberStatusReads { get; set; }
     private static readonly Lazy<AbnormalityDefinition[]> ConsumableDefinitions = new(static () =>
         AbnormalityRepository.FindAllAbnormalitiesBy(
             game: GameType.Wilds,
@@ -371,7 +373,9 @@ public sealed class MHWildsPlayer(
                         address: networkPartyMemberArray + (realPartyIndex * sizeof(long)),
                         offsets: AddressMap.GetOffsets("Network::Party::Member::HunterRank")
                     ),
-                Status = await GetPlayerStatusAsync(playerBase.BasePointer),
+                Status = SkipPartyMemberStatusReads
+                    ? new UpdatePlayerStatus { Affinity = 0, RawDamage = 0, ElementalDamage = 0 }
+                    : await GetPlayerStatusAsync(playerBase.BasePointer),
             };
 
             membersData[i] = data;

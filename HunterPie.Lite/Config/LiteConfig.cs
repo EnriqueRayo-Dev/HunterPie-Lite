@@ -212,6 +212,70 @@ public sealed class DamageWidgetOptions
     public bool ShowOnlyDuringCombat { get; set; } = false;
 }
 
+public enum SyncMode
+{
+    /// <summary>Sync disabled (default, strictly offline/local read-only).</summary>
+    Off,
+    /// <summary>Automatically isolates each hunt group using SHA-256 room IDs anchored to Slot 0 and auto-claims Host.</summary>
+    Auto,
+    /// <summary>Joins or hosts a fixed manual room code (e.g. MHW-7K4P).</summary>
+    ManualRoom
+}
+
+public enum SyncTransportKind
+{
+    /// <summary>Connects to a configurable WebSocket Relay URL (BYOR / Cloudflare Durable Object).</summary>
+    Relay,
+    /// <summary>Uses the embedded non-admin WebSocket hub for LAN, Tailscale, Radmin VPN, or ZeroTier.</summary>
+    DirectLan
+}
+
+public sealed class SyncOptions
+{
+    public const int DefaultDirectPort = 38472;
+
+    public SyncMode Mode { get; set; } = SyncMode.Off;
+    public SyncTransportKind Transport { get; set; } = SyncTransportKind.Relay;
+    public string RelayUrl { get; set; } = string.Empty;
+    public string RelayToken { get; set; } = string.Empty;
+    public string RoomCode { get; set; } = string.Empty;
+    public bool HostDirectHub { get; set; } = false;
+    public string DirectHostAddress { get; set; } = "127.0.0.1";
+    public int DirectPort { get; set; } = DefaultDirectPort;
+    public bool AutoClaimHost { get; set; } = true;
+    public bool ReceiveMonsters { get; set; } = true;
+    public bool ReceiveDamage { get; set; } = true;
+    public bool ReceiveDeaths { get; set; } = true;
+    public bool ShowSyncBadge { get; set; } = true;
+
+    public const int MaxRelayTokenLength = 128;
+
+    public void Sanitize()
+    {
+        RelayUrl = (RelayUrl ?? string.Empty).Trim();
+        RelayToken = SanitizeToken(RelayToken);
+        RoomCode = (RoomCode ?? string.Empty).Trim();
+        DirectHostAddress = string.IsNullOrWhiteSpace(DirectHostAddress) ? "127.0.0.1" : DirectHostAddress.Trim();
+        DirectPort = Math.Clamp(DirectPort <= 0 ? DefaultDirectPort : DirectPort, 1024, 65535);
+    }
+
+    internal static string SanitizeToken(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return string.Empty;
+
+        string trimmed = raw.Trim();
+        var sb = new System.Text.StringBuilder(Math.Min(trimmed.Length, MaxRelayTokenLength));
+        for (int i = 0; i < trimmed.Length && sb.Length < MaxRelayTokenLength; i++)
+        {
+            char c = trimmed[i];
+            if (c >= 0x21 && c <= 0x7E)
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
+}
+
 public sealed class LiteConfig
 {
     private static readonly JsonSerializerSettings SerializerSettings = new()
@@ -254,11 +318,30 @@ public sealed class LiteConfig
     /// <summary>Scale multiplier for the Design Mode Settings Panel (0.75 - 2.20), resizable via mouse wheel or +/- buttons.</summary>
     public float SettingsPanelScale { get; set; } = 1.0f;
 
-    /// <summary>Virtual-key code for Design Mode toggle (default: 0x91 = ScrollLock).</summary>
-    public uint DesignModeVirtualKey { get; set; } = 0x91; // VK_SCROLL
+    public const uint DefaultDesignModeVirtualKey = 0x91; // VK_SCROLL
+    public const uint DefaultDesignModeModifiers = 0;
+    public const uint DefaultDesignModeAltVirtualKey = 0x44; // VK_D
+    public const uint DefaultDesignModeAltModifiers = 0x03; // MOD_ALT | MOD_CONTROL (Ctrl+Alt+D)
+    public const uint DefaultToggleOverlayVirtualKey = 0x78; // VK_F9
+    public const uint DefaultToggleOverlayModifiers = 0;
+
+    /// <summary>Virtual-key code for primary Design Mode toggle (default: 0x91 = ScrollLock).</summary>
+    public uint DesignModeVirtualKey { get; set; } = DefaultDesignModeVirtualKey;
+
+    /// <summary>Win32 modifier flags for primary Design Mode toggle (MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4).</summary>
+    public uint DesignModeModifiers { get; set; } = DefaultDesignModeModifiers;
+
+    /// <summary>Alternative Design Mode toggle for 60%/65%/TKL/laptop keyboards without ScrollLock (default: Ctrl+Alt+D).</summary>
+    public uint DesignModeAltVirtualKey { get; set; } = DefaultDesignModeAltVirtualKey;
+
+    /// <summary>Win32 modifier flags for alternative Design Mode toggle (default: Ctrl+Alt).</summary>
+    public uint DesignModeAltModifiers { get; set; } = DefaultDesignModeAltModifiers;
 
     /// <summary>Virtual-key code for Overlay Show/Hide toggle (default: 0x78 = F9).</summary>
-    public uint ToggleOverlayVirtualKey { get; set; } = 0x78; // VK_F9
+    public uint ToggleOverlayVirtualKey { get; set; } = DefaultToggleOverlayVirtualKey;
+
+    /// <summary>Win32 modifier flags for Overlay Show/Hide toggle.</summary>
+    public uint ToggleOverlayModifiers { get; set; } = DefaultToggleOverlayModifiers;
 
     /// <summary>Default widgets layout (calibrated for 1920x1080 DIPs and auto-clamped to any resolution/DPI).</summary>
     public WidgetPlacement MonsterWidget { get; set; } = new()
@@ -283,6 +366,7 @@ public sealed class LiteConfig
 
     public MonsterWidgetOptions MonsterOptions { get; set; } = new();
     public DamageWidgetOptions DamageOptions { get; set; } = new();
+    public SyncOptions Sync { get; set; } = new();
 
     public static string GetConfigPath()
     {
@@ -353,10 +437,29 @@ public sealed class LiteConfig
         MaxOverlayFps = Math.Clamp(MaxOverlayFps, 10, 60);
         SettingsPanelScale = Math.Clamp(MathF.Round(SettingsPanelScale <= 0.1f ? 1.0f : SettingsPanelScale, 2), 0.75f, 2.20f);
 
+        DesignModeModifiers &= 0x07u;
+        DesignModeAltModifiers &= 0x07u;
+        ToggleOverlayModifiers &= 0x07u;
+
+        if (DesignModeVirtualKey == 0 && DesignModeAltVirtualKey == 0)
+        {
+            DesignModeVirtualKey = DefaultDesignModeVirtualKey;
+            DesignModeModifiers = DefaultDesignModeModifiers;
+        }
+
+        if (DesignModeAltVirtualKey != 0
+            && DesignModeAltVirtualKey == DesignModeVirtualKey
+            && DesignModeAltModifiers == DesignModeModifiers)
+        {
+            DesignModeAltVirtualKey = 0;
+            DesignModeAltModifiers = 0;
+        }
+
         MonsterWidget ??= new WidgetPlacement { X = 560f, Y = 24f, Width = WidgetPlacement.DefaultMonsterWidth };
         DamageWidget ??= new WidgetPlacement { X = 24f, Y = 320f, Width = WidgetPlacement.DefaultDamageWidth };
         MonsterOptions ??= new MonsterWidgetOptions();
         DamageOptions ??= new DamageWidgetOptions();
+        (Sync ??= new SyncOptions()).Sanitize();
 
         MonsterWidget.Width = MonsterWidget.Width <= 1f
             ? WidgetPlacement.DefaultMonsterWidth

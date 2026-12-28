@@ -435,14 +435,14 @@ public sealed class MHWildsMonster : CommonMonster
                     || buildUp.Current > 0.5f;
                 if (unkTriggered && _unknownActiveProbeIds.Add(ailment.Id))
                 {
-                    _logger.Info($"[AilmentProbe] Monster={Name} RawId={ailment.Id} Name={ailmentEntity.Id} Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={buildUp.Current:0.0}/{buildUp.Max:0.0}");
+                    _logger.Debug($"[AilmentProbe] Monster={Name} RawId={ailment.Id} Name={ailmentEntity.Id} Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={buildUp.Current:0.0}/{buildUp.Max:0.0}");
                 }
                 else if (!unkTriggered)
                 {
                     _unknownActiveProbeIds.Remove(ailment.Id);
                 }
             }
-            else if (ailment.Id is 25 or 27 or 28) // AILMENT_OFFSET (Parry) & AILMENT_POWERCLASH (27/28)
+            else if (ailment.Id is 13 or 25 or 27 or 28) // AILMENT_MOUNT (13), AILMENT_OFFSET (25) & AILMENT_POWERCLASH (27/28)
             {
                 if (_mechProbeLast.TryGetValue(ailment.Id, out var prev))
                 {
@@ -453,7 +453,7 @@ public sealed class MHWildsMonster : CommonMonster
 
                     if (significantChange)
                     {
-                        _logger.Info($"[MechProbe] Monster={Name} Id={ailmentEntity.Id}({ailment.Id}) Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={buildUp.Current:0.0}/{buildUp.Max:0.0} Count={ailmentEntity.Counter} Delta={ailmentEntity.LastHitDelta:0.0}");
+                        _logger.Debug($"[MechProbe] Monster={Name} Id={ailmentEntity.Id}({ailment.Id}) Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={buildUp.Current:0.0}/{buildUp.Max:0.0} Count={ailmentEntity.Counter} Delta={ailmentEntity.LastHitDelta:0.0}");
                         _mechProbeLast[ailment.Id] = (ailment.IsActive, buildUp.Current, buildUp.Max);
                     }
                     else if (buildUp.Current < prev.cur)

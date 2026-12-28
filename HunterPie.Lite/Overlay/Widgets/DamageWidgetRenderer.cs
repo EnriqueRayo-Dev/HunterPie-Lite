@@ -1,6 +1,7 @@
 using HunterPie.Lite.Backend;
 using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
+using HunterPie.Lite.Sync;
 using System.Drawing;
 using System.Globalization;
 using Vortice.Direct2D1;
@@ -61,7 +62,8 @@ public static class DamageWidgetRenderer
         bool isHovered,
         WidgetDragMode activeResizeEdge = WidgetDragMode.None,
         bool designHeaderAbove = true,
-        bool showDecimals = true)
+        bool showDecimals = true,
+        SyncStatusSnapshot? syncStatus = null)
     {
         (float width, float height) = Measure(damage, options, placement, designMode);
         if (width <= 0f || height <= 0f)
@@ -91,10 +93,27 @@ public static class DamageWidgetRenderer
             : timerStr;
 
         float rightHeaderW = 126f;
+        float syncBadgeUsed = 0f;
+        if (syncStatus is { State: SyncConnectionState.Hosting or SyncConnectionState.ConnectedAsClient or SyncConnectionState.FallbackLocal or SyncConnectionState.Reconnecting } st)
+        {
+            (string stText, ID2D1SolidColorBrush stBg) = st.State switch
+            {
+                SyncConnectionState.Hosting => ("HOST", res.HealthGreen),
+                SyncConnectionState.ConnectedAsClient => ("SYNC", res.CaptureMarker),
+                _ => ("LOCAL", res.HealthYellow)
+            };
+            float bw = 38f;
+            float bx = width - rightHeaderW - Padding - bw - 4f;
+            var stRect = new RoundedRectangle(new RectangleF(bx, 7f, bw, 16f), 4f, 4f);
+            ctx.FillRoundedRectangle(stRect, stBg);
+            ctx.DrawText(stText, res.BadgeFont, new Rect(bx, 7f, bw, 16f), res.TrackBg, DrawTextOptions.Clip);
+            syncBadgeUsed = bw + 6f;
+        }
+
         ctx.DrawText(
             $"{loc.UiText("TOTAL_DAMAGE")}: {displayDamage.TotalDamage.ToString("#,##0", Inv)}",
             res.SubtitleFont,
-            new Rect(Padding, 0f, width - rightHeaderW - Padding - 6f, HeaderHeight),
+            new Rect(Padding, 0f, Math.Max(60f, width - rightHeaderW - Padding - 6f - syncBadgeUsed), HeaderHeight),
             res.TextPrimary,
             DrawTextOptions.Clip
         );

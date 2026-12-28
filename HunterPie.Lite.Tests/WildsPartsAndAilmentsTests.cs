@@ -197,4 +197,33 @@ public sealed class WildsPartsAndAilmentsTests
         Assert.IsTrue(tail.IsFullyBroken);
         Assert.AreEqual(0f, tail.Sever);
     }
+
+    [TestMethod]
+    public void AilmentHitEstimator_ConservativeWindow_NeverInflatesOnSpike()
+    {
+        var mountDef = new AilmentDefinition { Id = 13, String = "AILMENT_MOUNT" };
+        var ailment = new MHWildsMonsterAilment(mountDef);
+
+        // Start bar at 0/600
+        ailment.Update(new MHWildsBuildUp { Current = 0f, Max = 600f });
+        Assert.AreEqual(0f, ailment.LastHitDelta, 0.01f);
+
+        // 1st hit: +100 -> window [100], lower-median = 100
+        ailment.Update(new MHWildsBuildUp { Current = 100f, Max = 600f });
+        Assert.AreEqual(100f, ailment.LastHitDelta, 0.01f);
+
+        // Spike / multi-hit tick: +200 -> window [100, 200], lower-median index 0 = 100 (MUST NOT inflate!)
+        ailment.Update(new MHWildsBuildUp { Current = 300f, Max = 600f });
+        Assert.AreEqual(100f, ailment.LastHitDelta, 0.01f);
+
+        // Capped smaller remainder hit (+51 reaching Max=351): ignored, stays 100
+        ailment.Update(new MHWildsBuildUp { Current = 351f, Max = 351f });
+        Assert.AreEqual(100f, ailment.LastHitDelta, 0.01f);
+
+        // Reset bar to 0/700, two lighter hits (+50, +50) -> window [100, 200, 50, 50] -> sorted [50, 50, 100, 200], index 1 = 50
+        ailment.Update(new MHWildsBuildUp { Current = 0f, Max = 700f });
+        ailment.Update(new MHWildsBuildUp { Current = 50f, Max = 700f });
+        ailment.Update(new MHWildsBuildUp { Current = 100f, Max = 700f });
+        Assert.AreEqual(50f, ailment.LastHitDelta, 0.01f);
+    }
 }

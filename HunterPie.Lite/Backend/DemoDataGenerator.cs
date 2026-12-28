@@ -1,3 +1,4 @@
+using HunterPie.Core.Game.Entity.Enemy;
 using HunterPie.Core.Game.Enums;
 using HunterPie.Lite.Localization;
 
@@ -5,10 +6,9 @@ namespace HunterPie.Lite.Backend;
 
 /// <summary>
 /// Generates realistic live-updating Monster Hunter Wilds data for --demo mode showcasing:
-/// - Fixed percentage status ailments with proc counters (Flash x2, Mount x1, Paralysis, Poison)
-/// - Severable part with HP progress bar (Tail)
-/// - Breakable parts <= 33% HP remaining as fixed percentage chips
-/// - Thousands comma & decimal point formatting on large numbers
+/// - RawHuntSnapshot + LocalClientContext pipeline so Demo Mode supports client filters &amp; Host->Client Sync testing
+/// - Severable part with HP progress bar (Tail) &amp; breakable parts &lt;= 33% HP remaining
+/// - Status ailments &amp; mechanics (Parry, Mount, Power Clash, Flash, Paralysis, Poison)
 /// </summary>
 public sealed class DemoDataGenerator
 {
@@ -20,7 +20,7 @@ public sealed class DemoDataGenerator
         _loc = loc;
     }
 
-    public OverlaySnapshot BuildSnapshot()
+    public RawHuntSnapshot BuildRawSnapshot(out LocalClientContext localContext)
     {
         long nowMs = Environment.TickCount64;
         float elapsed = Math.Max(1f, (nowMs - _startMs) / 1000f);
@@ -31,41 +31,30 @@ public sealed class DemoDataGenerator
         bool arkveldEnraged = ((int)(elapsed / 18f) % 2) == 0;
         float enrageRemaining = arkveldEnraged ? 18f - (elapsed % 18f) : 0f;
 
-        var arkveldParts = new List<PartSnapshot>
+        var arkveldParts = new List<RawPartState>
         {
-            // Severable part (shows with HP bar)
-            new("PART_TAIL", _loc.LocalizePart("PART_TAIL"), Math.Max(120f, 1800f - ((elapsed * 22f) % 1650f)), 1800f, 0, 1, false, PartType.Severable, nowMs),
-            // Breakable parts <= 1/3 HP remaining (dedicated Parts block below States with full readable names)
-            new("PART_L_FORELEG", _loc.LocalizePart("PART_L_FORELEG"), 285f, 1200f, 0, 1, false, PartType.Breakable, nowMs),
-            new("PART_R_FORELEG", _loc.LocalizePart("PART_R_FORELEG"), 142f, 950f, 0, 1, false, PartType.Breakable, nowMs)
+            new("PART_TAIL", PartType.Severable, Math.Max(120f, 1800f - ((elapsed * 22f) % 1650f)), 1800f, 0, 1, false),
+            new("PART_L_FORELEG", PartType.Breakable, 285f, 1200f, 0, 1, false),
+            new("PART_R_FORELEG", PartType.Breakable, 142f, 950f, 0, 1, false)
         };
 
         bool paraActive = ((int)(elapsed / 14f) % 3) == 1;
-        var arkveldAilments = new List<AilmentSnapshot>
+        var arkveldAilments = new List<RawAilmentState>
         {
-            new("AILMENT_OFFSET", _loc.LocalizeAilment("AILMENT_OFFSET"),
-                200f, 301f, 0f, 0f, 2, false, nowMs, LastHitDelta: 100f),
-            new("AILMENT_MOUNT", _loc.LocalizeAilment("AILMENT_MOUNT"),
-                120f, 420f, 0f, 15f, 1, false, nowMs, LastHitDelta: 100f),
-            new("AILMENT_POWERCLASH", _loc.LocalizeAilment("AILMENT_POWERCLASH"),
-                550f, 600f, 0f, 0f, 1, false, nowMs, LastHitDelta: 50f),
-            new("AILMENT_FLASH", _loc.LocalizeAilment("AILMENT_FLASH"),
-                0f, 200f, 0f, 8f, 2, false, nowMs, LastActiveDuration: 6f, InitialActiveDuration: 12f),
-            new("AILMENT_PARALYSIS", _loc.LocalizeAilment("AILMENT_PARALYSIS"),
-                paraActive ? 400f : 352f, 400f,
-                paraActive ? 14f - (elapsed % 14f) : 0f, 14f,
-                1, paraActive, nowMs),
-            new("AILMENT_POISON", _loc.LocalizeAilment("AILMENT_POISON"),
-                300f, 300f,
-                Math.Max(0f, 20f - (elapsed % 25f)), 20f,
-                2, (elapsed % 25f) < 20f, nowMs)
+            new("AILMENT_OFFSET", 200f, 301f, 0f, 0f, 2, false, LastHitDelta: 100f),
+            new("AILMENT_MOUNT", 180f, 240f, 0f, 15f, 1, false, LastHitDelta: 60f),
+            new("AILMENT_POWERCLASH", 550f, 600f, 0f, 0f, 1, false, LastHitDelta: 50f),
+            new("AILMENT_FLASH", 0f, 200f, 0f, 8f, 2, false, LastActiveDuration: 6f, InitialActiveDuration: 12f),
+            new("AILMENT_PARALYSIS", paraActive ? 400f : 352f, 400f, paraActive ? 14f - (elapsed % 14f) : 0f, 14f, 1, paraActive),
+            new("AILMENT_POISON", 300f, 300f, Math.Max(0f, 20f - (elapsed % 25f)), 20f, 2, (elapsed % 25f) < 20f)
         };
 
-        var monsters = new List<MonsterSnapshot>
+        var monsters = new List<RawMonsterState>
         {
             new(
-                Id: 27,
-                Name: _loc.IsSpanish ? "Arkveld Curtido (Demo)" : "Tempered Arkveld (Demo)",
+                TargetKey: 9001,
+                MonsterId: 27,
+                Variant: VariantType.Tempered,
                 Health: arkveldHp,
                 MaxHealth: arkveldMax,
                 CaptureThreshold: 0.20f,
@@ -73,11 +62,12 @@ public sealed class DemoDataGenerator
                 EnrageTimer: enrageRemaining,
                 EnrageMaxTimer: 18f,
                 Crown: Crown.Gold,
-                IsTargeted: true,
                 IsQuestTarget: true,
+                IsDeadOrCaptured: false,
                 Parts: arkveldParts,
                 Ailments: arkveldAilments,
-                Weaknesses: [Element.Dragon, Element.Thunder]
+                Weaknesses: [Element.Dragon, Element.Thunder],
+                FallbackName: _loc.IsSpanish ? "Arkveld Curtido (Demo)" : "Tempered Arkveld (Demo)"
             )
         };
 
@@ -86,29 +76,60 @@ public sealed class DemoDataGenerator
         int d2 = (int)(fightSeconds * 94.8f);
         int d3 = (int)(fightSeconds * 78.2f);
         int d4 = (int)(fightSeconds * 41.5f);
-        int total = Math.Max(1, d1 + d2 + d3 + d4);
+        string localName = _loc.IsSpanish ? "CazadorLocal_Pro" : "LocalHunter_Pro";
 
-        var members = new List<PartyMemberSnapshot>
+        var members = new List<RawPartyMemberState>
         {
-            new(_loc.IsSpanish ? "CazadorLocal_Pro" : "LocalHunter_Pro", Weapon.Longsword, _loc.LocalizeWeapon(Weapon.Longsword), d1, d1 / fightSeconds, (float)d1 / total, 0, true, false),
-            new("Elena_BowMaster", Weapon.Bow, _loc.LocalizeWeapon(Weapon.Bow), d2, d2 / fightSeconds, (float)d2 / total, 1, false, false),
-            new("Kaito", Weapon.ChargeBlade, _loc.LocalizeWeapon(Weapon.ChargeBlade), d3, d3 / fightSeconds, (float)d3 / total, 2, false, false),
-            new("Olivia", Weapon.Hammer, _loc.LocalizeWeapon(Weapon.Hammer), d4, d4 / fightSeconds, (float)d4 / total, 3, false, true)
+            new(localName, Weapon.Longsword, d1, 0, false, true, 0f, fightSeconds * 0.90f),
+            new("Elena_BowMaster", Weapon.Bow, d2, 1, false, false, 0f, fightSeconds * 0.85f),
+            new("Kaito", Weapon.ChargeBlade, d3, 2, false, false, 0f, fightSeconds * 0.80f),
+            new("Olivia", Weapon.Hammer, d4, 3, true, false, 0f, fightSeconds * 0.92f)
         };
 
-        return new OverlaySnapshot(
+        localContext = new LocalClientContext(
             ConnectionState: BackendConnectionState.Demo,
             StatusDetail: "DEMO",
             GameWindowHandle: IntPtr.Zero,
             IsGameFocused: true,
             IsInHuntingZone: true,
-            IsInQuest: true,
             IsGameUiOpen: false,
-            Monsters: monsters,
-            Damage: new DamageSnapshot(total, fightSeconds, 0, 3, members),
+            StageId: 100,
+            LocalPlayerName: localName,
+            LocalPlayerSlot: 0,
+            LocalWeapon: Weapon.Longsword,
+            LockedMonsterTargetKey: 9001,
+            LockedMonsterId: 27,
+            InferredMonsterTargetKey: 9001,
+            InferredMonsterId: 27,
             LastScanMicroseconds: 420,
             CacheHitPercent: 94.2f,
             SnapshotTimestampMs: nowMs
         );
+
+        return new RawHuntSnapshot(
+            IsInHuntingZone: true,
+            IsInQuest: true,
+            QuestId: 90001,
+            StageId: 100,
+            Monsters: monsters,
+            Party: new RawPartyState(
+                IsInQuest: true,
+                QuestId: 90001,
+                StageId: 100,
+                CombatElapsedSec: fightSeconds,
+                IsCombatFrozen: false,
+                QuestDeaths: 0,
+                QuestMaxDeaths: 3,
+                Members: members
+            ),
+            TimestampMs: nowMs
+        );
+    }
+
+    public OverlaySnapshot BuildSnapshot()
+    {
+        RawHuntSnapshot raw = BuildRawSnapshot(out LocalClientContext localCtx);
+        var projector = new SnapshotProjector(new Config.LiteConfig(), _loc);
+        return projector.Project(raw, localCtx);
     }
 }

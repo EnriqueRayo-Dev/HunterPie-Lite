@@ -33,4 +33,10 @@ Installer/installer
 # HunterPie.Lite build artifacts
 dist/
 lite-config.json
+sync-invite.txt
 HunterPie.Lite.log
+
+# Relay (Cloudflare Worker)
+node_modules/
+.wrangler/
+.dev.vars

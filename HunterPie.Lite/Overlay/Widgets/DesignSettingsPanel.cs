@@ -1,6 +1,7 @@
 using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
 using HunterPie.Lite.Native;
+using HunterPie.Lite.Sync;
 using System.Diagnostics;
 using System.Drawing;
 using System.Numerics;
@@ -14,7 +15,18 @@ public enum SettingsTab
 {
     Monsters,
     Damage,
+    Sync,
     General
+}
+
+public enum SyncTextField
+{
+    None,
+    RoomCode,
+    RelayUrl,
+    RelayToken,
+    DirectHost,
+    DirectPort
 }
 
 public enum MonsterSubTab
@@ -22,6 +34,14 @@ public enum MonsterSubTab
     Card,
     Ailments,
     Parts
+}
+
+public enum HotkeySlot
+{
+    None,
+    DesignPrimary,
+    DesignAlt,
+    ToggleOverlay
 }
 
 /// <summary>
@@ -87,6 +107,24 @@ public sealed class DesignSettingsPanel
     private Action _openWorldResetModeChanged = static () => { };
     private Action _triggerEasterEgg = static () => { };
     private Func<bool> _isEasterEggActive = static () => false;
+    private Func<bool> _reloadHotkeys = static () => true;
+    private Action<bool> _setCaptureSuspended = static _ => { };
+    private HotkeySlot _capturingSlot = HotkeySlot.None;
+    private string? _hotkeyFeedbackKey;
+    private bool _isOpen = true;
+
+    private Func<SyncStatusSnapshot> _getSyncStatus = static () => SyncStatusSnapshot.Off;
+    private Action _applySyncConfig = static () => { };
+    private Action _claimHost = static () => { };
+    private Action _releaseHost = static () => { };
+    private Action _disconnectSync = static () => { };
+    private Func<string?> _getClipboard = static () => Win32.TryGetClipboardText();
+    private Func<string, bool> _setClipboard = static t => Win32.TrySetClipboardText(t);
+    private SyncTextField _activeTextField = SyncTextField.None;
+    private string _editBuffer = string.Empty;
+    private string? _syncToastKey;
+    private long _syncToastUntilMs;
+    private bool _showAdvancedSync;
 
     private readonly List<HitTarget> _hitTargets = new(72);
 
@@ -107,7 +145,28 @@ public sealed class DesignSettingsPanel
     private int _eggClickCount;
     private long _lastEggClickTimestamp;
 
-    public bool IsOpen { get; set; } = true;
+    public bool IsOpen
+    {
+        get => _isOpen;
+        set
+        {
+            if (_isOpen == value)
+                return;
+            _isOpen = value;
+            if (!value)
+            {
+                CancelHotkeyCapture();
+                CommitActiveTextField();
+            }
+        }
+    }
+    public bool IsCapturingHotkey => _capturingSlot != HotkeySlot.None;
+    public HotkeySlot CapturingSlot => _capturingSlot;
+    public string? HotkeyFeedbackKey => _hotkeyFeedbackKey;
+    public bool IsEditingText => _activeTextField != SyncTextField.None;
+    public bool ShowAdvancedSync { get => _showAdvancedSync; set => _showAdvancedSync = value; }
+    public SyncTextField ActiveTextField => _activeTextField;
+    public string ActiveEditBuffer => _editBuffer;
     public SettingsTab ActiveTab { get; set; } = SettingsTab.Monsters;
     public MonsterSubTab ActiveMonsterSubTab { get; set; } = MonsterSubTab.Card;
     public bool IsDragging => _dragging;
@@ -151,6 +210,448 @@ public sealed class DesignSettingsPanel
     {
         _triggerEasterEgg = triggerEasterEgg ?? (static () => { });
         _isEasterEggActive = isEasterEggActive ?? (static () => false);
+    }
+
+    public void ConfigureHotkeys(Func<bool> reloadHotkeys, Action<bool> setCaptureSuspended)
+    {
+        _reloadHotkeys = reloadHotkeys ?? (static () => true);
+        _setCaptureSuspended = setCaptureSuspended ?? (static _ => { });
+    }
+
+    public void ConfigureSync(
+        Func<SyncStatusSnapshot> getStatus,
+        Action applyConfig,
+        Action claimHost,
+        Action releaseHost,
+        Action disconnect,
+        Func<string?>? getClipboard = null,
+        Func<string, bool>? setClipboard = null)
+    {
+        _getSyncStatus = getStatus ?? (static () => SyncStatusSnapshot.Off);
+        _applySyncConfig = applyConfig ?? (static () => { });
+        _claimHost = claimHost ?? (static () => { });
+        _releaseHost = releaseHost ?? (static () => { });
+        _disconnectSync = disconnect ?? (static () => { });
+        if (getClipboard is not null) _getClipboard = getClipboard;
+        if (setClipboard is not null) _setClipboard = setClipboard;
+    }
+
+    public void BeginTextEdit(SyncTextField field)
+    {
+        if (field == SyncTextField.None)
+        {
+            CommitActiveTextField();
+            return;
+        }
+
+        CancelHotkeyCapture();
+        if (_activeTextField != SyncTextField.None && _activeTextField != field)
+            CommitActiveTextField();
+
+        _activeTextField = field;
+        _editBuffer = field switch
+        {
+            SyncTextField.RoomCode => _config.Sync.RoomCode ?? string.Empty,
+            SyncTextField.RelayUrl => _config.Sync.RelayUrl ?? string.Empty,
+            SyncTextField.RelayToken => _config.Sync.RelayToken ?? string.Empty,
+            SyncTextField.DirectHost => _config.Sync.DirectHostAddress ?? string.Empty,
+            SyncTextField.DirectPort => _config.Sync.DirectPort.ToString(),
+            _ => string.Empty
+        };
+    }
+
+    public void CommitActiveTextField()
+    {
+        if (_activeTextField == SyncTextField.None)
+            return;
+
+        SyncTextField field = _activeTextField;
+        string val = _editBuffer.Trim();
+        _activeTextField = SyncTextField.None;
+        _editBuffer = string.Empty;
+
+        switch (field)
+        {
+            case SyncTextField.RoomCode:
+                _config.Sync.RoomCode = val;
+                break;
+
+            case SyncTextField.RelayUrl:
+                _config.Sync.RelayUrl = val;
+                break;
+
+            case SyncTextField.RelayToken:
+                _config.Sync.RelayToken = val;
+                break;
+
+            case SyncTextField.DirectHost:
+                if (!string.IsNullOrWhiteSpace(val))
+                    _config.Sync.DirectHostAddress = val;
+                break;
+
+            case SyncTextField.DirectPort:
+                if (int.TryParse(val, out int port))
+                    _config.Sync.DirectPort = Math.Clamp(port, 1024, 65535);
+                break;
+        }
+
+        _config.Sync.Sanitize();
+        _config.Save();
+    }
+
+    public bool HandleTextKeyDown(uint vk, bool ctrl)
+    {
+        if (_activeTextField == SyncTextField.None)
+            return false;
+
+        if (vk == Win32.VK_ESCAPE)
+        {
+            _activeTextField = SyncTextField.None;
+            _editBuffer = string.Empty;
+            return true;
+        }
+
+        if (vk == Win32.VK_RETURN)
+        {
+            CommitActiveTextField();
+            _applySyncConfig();
+            return true;
+        }
+
+        if (vk == Win32.VK_BACK)
+        {
+            if (_editBuffer.Length > 0)
+                _editBuffer = _editBuffer[..^1];
+            return true;
+        }
+
+        if (ctrl && vk == Win32.VK_V)
+        {
+            string? clip = _getClipboard();
+            if (!string.IsNullOrEmpty(clip))
+                _editBuffer = FilterFieldString(_activeTextField, clip);
+            return true;
+        }
+
+        if (ctrl && vk == Win32.VK_C)
+        {
+            if (_activeTextField != SyncTextField.RelayToken)
+                _setClipboard(_editBuffer);
+            return true;
+        }
+
+        return true;
+    }
+
+    public bool HandleChar(char ch)
+    {
+        if (_activeTextField == SyncTextField.None || ch < 0x20)
+            return false;
+
+        int maxLen = GetFieldMaxLength(_activeTextField);
+        if (_editBuffer.Length >= maxLen)
+            return true;
+
+        if (IsAllowedFieldChar(_activeTextField, ch))
+            _editBuffer += ch;
+
+        return true;
+    }
+
+    public bool TryCopyInvite()
+    {
+        CommitActiveTextField();
+        SyncOptions opts = _config.Sync;
+        string invite = SyncProtocol.FormatInvite(opts.RelayUrl, opts.RelayToken, opts.Mode, opts.RoomCode);
+        if (string.IsNullOrEmpty(invite) || !_setClipboard(invite))
+        {
+            ShowSyncToast("SYNC_TOAST_INVITE_ERR");
+            return false;
+        }
+
+        ShowSyncToast("SYNC_TOAST_INVITE_COPIED");
+        return true;
+    }
+
+    public bool TryPasteInvite()
+    {
+        string? clip = _getClipboard();
+        if (!SyncProtocol.TryParseInvite(clip, out SyncInvitePayload invite))
+        {
+            ShowSyncToast("SYNC_TOAST_INVITE_INVALID");
+            return false;
+        }
+
+        SyncOptions opts = _config.Sync;
+        opts.Transport = SyncTransportKind.Relay;
+        opts.RelayUrl = invite.RelayUrl;
+        opts.RelayToken = invite.RelayToken;
+        opts.Mode = invite.Mode;
+        if (invite.Mode == SyncMode.ManualRoom)
+            opts.RoomCode = invite.RoomCode;
+
+        _activeTextField = SyncTextField.None;
+        _editBuffer = string.Empty;
+
+        opts.Sanitize();
+        _config.Save();
+        _applySyncConfig();
+        ShowSyncToast("SYNC_TOAST_INVITE_APPLIED");
+        return true;
+    }
+
+    private void PasteIntoField(SyncTextField field)
+    {
+        string? clip = _getClipboard();
+        if (string.IsNullOrWhiteSpace(clip))
+            return;
+
+        if (field == SyncTextField.RelayUrl)
+        {
+            string t = clip.Trim();
+            if (t.StartsWith(SyncProtocol.InviteSchemePrefix, StringComparison.OrdinalIgnoreCase)
+                || t.Contains('#')
+                || t.Contains("?room=", StringComparison.OrdinalIgnoreCase)
+                || t.Contains("&room=", StringComparison.OrdinalIgnoreCase))
+            {
+                TryPasteInvite();
+                return;
+            }
+        }
+
+        string filtered = FilterFieldString(field, clip);
+        if (filtered.Length == 0)
+            return;
+
+        switch (field)
+        {
+            case SyncTextField.RoomCode:
+                _config.Sync.RoomCode = filtered;
+                break;
+            case SyncTextField.RelayUrl:
+                _config.Sync.RelayUrl = filtered;
+                break;
+            case SyncTextField.RelayToken:
+                _config.Sync.RelayToken = filtered;
+                break;
+            case SyncTextField.DirectHost:
+                _config.Sync.DirectHostAddress = filtered;
+                break;
+            case SyncTextField.DirectPort:
+                if (int.TryParse(filtered, out int port))
+                    _config.Sync.DirectPort = Math.Clamp(port, 1024, 65535);
+                break;
+        }
+
+        if (_activeTextField == field)
+            _editBuffer = filtered;
+
+        _config.Sync.Sanitize();
+        _config.Save();
+    }
+
+    private void ShowSyncToast(string locKey)
+    {
+        _syncToastKey = locKey;
+        _syncToastUntilMs = Environment.TickCount64 + 2500;
+    }
+
+    private static int GetFieldMaxLength(SyncTextField field) => field switch
+    {
+        SyncTextField.DirectPort => 5,
+        SyncTextField.RoomCode => 32,
+        SyncTextField.DirectHost => 64,
+        SyncTextField.RelayToken => SyncOptions.MaxRelayTokenLength,
+        SyncTextField.RelayUrl => 160,
+        _ => 0
+    };
+
+    private static bool IsAllowedFieldChar(SyncTextField field, char c) => field switch
+    {
+        SyncTextField.DirectPort => c >= '0' && c <= '9',
+        SyncTextField.RoomCode => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '-' or '_' or ':',
+        SyncTextField.DirectHost => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '.' or '-' or ':',
+        SyncTextField.RelayToken => c >= 0x21 && c <= 0x7E,
+        SyncTextField.RelayUrl => c >= 0x21 && c <= 0x7E,
+        _ => false
+    };
+
+    private static string FilterFieldString(SyncTextField field, string raw)
+    {
+        int maxLen = GetFieldMaxLength(field);
+        var sb = new System.Text.StringBuilder(Math.Min(raw.Length, maxLen));
+        foreach (char c in raw.Trim())
+        {
+            if (sb.Length >= maxLen)
+                break;
+            if (IsAllowedFieldChar(field, c))
+                sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    public void BeginHotkeyCapture(HotkeySlot slot)
+    {
+        if (slot == HotkeySlot.None)
+        {
+            CancelHotkeyCapture();
+            return;
+        }
+
+        if (_capturingSlot == slot)
+        {
+            CancelHotkeyCapture();
+            return;
+        }
+
+        _hotkeyFeedbackKey = null;
+        CommitActiveTextField();
+        bool wasCapturing = _capturingSlot != HotkeySlot.None;
+        _capturingSlot = slot;
+        if (!wasCapturing)
+            _setCaptureSuspended(true);
+    }
+
+    public void CancelHotkeyCapture()
+    {
+        if (_capturingSlot == HotkeySlot.None)
+            return;
+
+        _capturingSlot = HotkeySlot.None;
+        _setCaptureSuspended(false);
+    }
+
+    public bool HandleCapturedKey(uint vk, uint modifiers)
+    {
+        HotkeySlot slot = _capturingSlot;
+        if (slot == HotkeySlot.None)
+            return false;
+
+        if (vk == Win32.VK_ESCAPE)
+        {
+            CancelHotkeyCapture();
+            return true;
+        }
+
+        if (Win32.IsModifierVirtualKey(vk))
+            return true;
+
+        uint cleanMods = modifiers & Win32.MOD_VALID_MASK;
+        if (!Win32.IsAllowedHotkey(vk, cleanMods))
+        {
+            _hotkeyFeedbackKey = "SETTINGS_HK_INVALID";
+            CancelHotkeyCapture();
+            return true;
+        }
+
+        // Check conflict against ToggleOverlay (or vice versa)
+        if (slot is HotkeySlot.DesignPrimary or HotkeySlot.DesignAlt
+            && vk == _config.ToggleOverlayVirtualKey && cleanMods == _config.ToggleOverlayModifiers)
+        {
+            _hotkeyFeedbackKey = "SETTINGS_HK_CONFLICT";
+            CancelHotkeyCapture();
+            return true;
+        }
+
+        if (slot == HotkeySlot.ToggleOverlay
+            && ((vk == _config.DesignModeVirtualKey && cleanMods == _config.DesignModeModifiers)
+                || (vk == _config.DesignModeAltVirtualKey && cleanMods == _config.DesignModeAltModifiers)))
+        {
+            _hotkeyFeedbackKey = "SETTINGS_HK_CONFLICT";
+            CancelHotkeyCapture();
+            return true;
+        }
+
+        uint prevPriVk = _config.DesignModeVirtualKey;
+        uint prevPriMods = _config.DesignModeModifiers;
+        uint prevAltVk = _config.DesignModeAltVirtualKey;
+        uint prevAltMods = _config.DesignModeAltModifiers;
+        uint prevTogVk = _config.ToggleOverlayVirtualKey;
+        uint prevTogMods = _config.ToggleOverlayModifiers;
+
+        switch (slot)
+        {
+            case HotkeySlot.DesignPrimary:
+                _config.DesignModeVirtualKey = vk;
+                _config.DesignModeModifiers = cleanMods;
+                if (_config.DesignModeAltVirtualKey == vk && _config.DesignModeAltModifiers == cleanMods)
+                {
+                    _config.DesignModeAltVirtualKey = 0;
+                    _config.DesignModeAltModifiers = 0;
+                }
+                break;
+
+            case HotkeySlot.DesignAlt:
+                _config.DesignModeAltVirtualKey = vk;
+                _config.DesignModeAltModifiers = cleanMods;
+                if (_config.DesignModeVirtualKey == vk && _config.DesignModeModifiers == cleanMods)
+                {
+                    _config.DesignModeAltVirtualKey = 0;
+                    _config.DesignModeAltModifiers = 0;
+                }
+                break;
+
+            case HotkeySlot.ToggleOverlay:
+                _config.ToggleOverlayVirtualKey = vk;
+                _config.ToggleOverlayModifiers = cleanMods;
+                break;
+        }
+
+        _capturingSlot = HotkeySlot.None;
+        bool registered = _reloadHotkeys();
+        if (!registered)
+        {
+            _config.DesignModeVirtualKey = prevPriVk;
+            _config.DesignModeModifiers = prevPriMods;
+            _config.DesignModeAltVirtualKey = prevAltVk;
+            _config.DesignModeAltModifiers = prevAltMods;
+            _config.ToggleOverlayVirtualKey = prevTogVk;
+            _config.ToggleOverlayModifiers = prevTogMods;
+            _reloadHotkeys();
+            _hotkeyFeedbackKey = "SETTINGS_HK_IN_USE";
+            return true;
+        }
+
+        _hotkeyFeedbackKey = null;
+        _config.Save();
+        return true;
+    }
+
+    private void ApplyDesignPreset(uint vk, uint mods)
+    {
+        CancelHotkeyCapture();
+        if (vk == _config.ToggleOverlayVirtualKey && mods == _config.ToggleOverlayModifiers)
+        {
+            _hotkeyFeedbackKey = "SETTINGS_HK_CONFLICT";
+            return;
+        }
+
+        uint prevVk = _config.DesignModeVirtualKey;
+        uint prevMods = _config.DesignModeModifiers;
+        uint prevAltVk = _config.DesignModeAltVirtualKey;
+        uint prevAltMods = _config.DesignModeAltModifiers;
+
+        _config.DesignModeVirtualKey = vk;
+        _config.DesignModeModifiers = mods;
+        if (_config.DesignModeAltVirtualKey == vk && _config.DesignModeAltModifiers == mods)
+        {
+            _config.DesignModeAltVirtualKey = 0;
+            _config.DesignModeAltModifiers = 0;
+        }
+
+        if (!_reloadHotkeys())
+        {
+            _config.DesignModeVirtualKey = prevVk;
+            _config.DesignModeModifiers = prevMods;
+            _config.DesignModeAltVirtualKey = prevAltVk;
+            _config.DesignModeAltModifiers = prevAltMods;
+            _reloadHotkeys();
+            _hotkeyFeedbackKey = "SETTINGS_HK_IN_USE";
+            return;
+        }
+
+        _hotkeyFeedbackKey = null;
+        _config.Save();
     }
 
     public void ResetDefaultPosition()
@@ -216,12 +717,18 @@ public sealed class DesignSettingsPanel
 
         for (int i = 0; i < _hitTargets.Count; i++)
         {
-            if (_hitTargets[i].OnClick is not null && _hitTargets[i].LocalRect.Contains(lx, ly))
+            HitTarget target = _hitTargets[i];
+            if (target.OnClick is not null && target.LocalRect.Contains(lx, ly))
             {
-                _hitTargets[i].OnClick!();
+                if (_activeTextField != SyncTextField.None && !target.Id.StartsWith("SYNC_TXT_", StringComparison.Ordinal))
+                    CommitActiveTextField();
+                target.OnClick!();
                 return true;
             }
         }
+
+        if (_activeTextField != SyncTextField.None)
+            CommitActiveTextField();
 
         if (_localHeaderDragBounds.Contains(lx, ly))
         {
@@ -326,7 +833,7 @@ public sealed class DesignSettingsPanel
         );
 
         // Version pill (3x click triggers Hypercurtido Arkveld Easter Egg for Enriqu32001!)
-        var verRect = new RectangleF(166f, 5f, 52f, 20f);
+        var verRect = new RectangleF(166f, 5f, 104f, 20f);
         _hitTargets.Add(new HitTarget("VER_EGG", verRect, OnVersionEggClicked, "TIP_VERSION_EGG_T", "TIP_VERSION_EGG_B"));
         if (_hoveredId == "VER_EGG")
             ctx.FillRoundedRectangle(new RoundedRectangle(verRect, 4f, 4f), res.LocalPlayerHighlight);
@@ -368,12 +875,13 @@ public sealed class DesignSettingsPanel
         float innerX = PadX;
         float innerW = PanelWidth - (PadX * 2f);
 
-        // --- 3 Clear Top-Level Tabs: Widget 1 (Monstruos) | Widget 2 (Daño / DPS) | General ---
+        // --- 4 Clear Top-Level Tabs: Monstruos | Daño / DPS | Sala / Sync | General ---
         float tabY = HeaderHeight + 7f;
         (SettingsTab tab, string key)[] tabs =
         [
             (SettingsTab.Monsters, "TAB_MONSTERS"),
             (SettingsTab.Damage, "TAB_DAMAGE"),
+            (SettingsTab.Sync, "TAB_SYNC"),
             (SettingsTab.General, "TAB_GENERAL")
         ];
         DrawTabBar(ctx, res, innerX, tabY, innerW, tabs);
@@ -400,6 +908,10 @@ public sealed class DesignSettingsPanel
 
             case SettingsTab.Damage:
                 DrawDamageTab(ctx, res, innerX, cy + 2f, innerW);
+                break;
+
+            case SettingsTab.Sync:
+                DrawSyncTab(ctx, res, innerX, cy + 2f, innerW);
                 break;
 
             case SettingsTab.General:
@@ -466,7 +978,15 @@ public sealed class DesignSettingsPanel
             SettingsTab tab = tabs[i].tab;
             string id = $"TAB_{i}";
             var rect = new RectangleF(x + (i * (tabW + gap)), y, tabW, TabBarHeight);
-            _hitTargets.Add(new HitTarget(id, rect, () => ActiveTab = tab, null, null));
+            _hitTargets.Add(new HitTarget(id, rect, () =>
+            {
+                if (ActiveTab != tab)
+                {
+                    CancelHotkeyCapture();
+                    CommitActiveTextField();
+                }
+                ActiveTab = tab;
+            }, null, null));
 
             bool active = ActiveTab == tab;
             bool hovered = _hoveredId == id;
@@ -917,6 +1437,391 @@ public sealed class DesignSettingsPanel
         _config.Save();
     }
 
+    private void DrawSyncTab(ID2D1DeviceContext ctx, RenderResources res, float x, float cy, float w)
+    {
+        SyncOptions opts = _config.Sync;
+        SyncStatusSnapshot st = _getSyncStatus();
+        long nowMs = Environment.TickCount64;
+        if (_syncToastKey is not null && nowMs > _syncToastUntilMs)
+            _syncToastKey = null;
+
+        // --- Live Status Card ---
+        float statusH = 36f;
+        var statusRR = new RoundedRectangle(new RectangleF(x, cy, w, statusH), 5f, 5f);
+        ctx.FillRoundedRectangle(statusRR, res.SubBlockBg);
+
+        (ID2D1SolidColorBrush dotBrush, string stateLine) = st.State switch
+        {
+            SyncConnectionState.Hosting => (res.HealthGreen, string.Format(_loc.UiText("SYNC_STATE_HOST"), Math.Max(1, st.PeerCount), SyncProtocol.MaxPeersPerRoom)),
+            SyncConnectionState.ConnectedAsClient => (res.CaptureMarker, string.Format(_loc.UiText("SYNC_STATE_CLIENT"), string.IsNullOrEmpty(st.HostName) ? "?" : st.HostName, st.RttMs)),
+            SyncConnectionState.IdleSolo => (res.TextMuted, _loc.UiText("SYNC_STATE_SOLO")),
+            SyncConnectionState.Connecting => (res.HealthYellow, _loc.UiText("SYNC_STATE_CONNECTING")),
+            SyncConnectionState.FallbackLocal => (res.HealthYellow, _loc.UiText("SYNC_STATE_FALLBACK")),
+            SyncConnectionState.Reconnecting => (res.HealthYellow, _loc.UiText("SYNC_STATE_RECONNECTING")),
+            SyncConnectionState.Error => (res.HealthRed, _loc.UiText("SYNC_STATE_ERROR")),
+            _ => (res.TextMuted, string.IsNullOrEmpty(opts.RelayUrl) ? _loc.UiText("SYNC_STATE_UNCONFIGURED") : _loc.UiText("SYNC_STATE_OFF"))
+        };
+
+        ctx.DrawRoundedRectangle(statusRR, st.State == SyncConnectionState.Hosting ? res.HealthGreen : (st.State == SyncConnectionState.ConnectedAsClient ? res.CaptureMarker : res.SubBlockBorder), 1f);
+        ctx.FillEllipse(new Ellipse(new Vector2(x + 12f, cy + 12f), 4f, 4f), dotBrush);
+
+        bool canCopyRoom = !string.IsNullOrEmpty(st.ActiveRoomId) || (opts.Mode == SyncMode.ManualRoom && !string.IsNullOrEmpty(opts.RoomCode));
+        float copyBtnW = canCopyRoom ? 48f : 0f;
+        float textW = w - 26f - (canCopyRoom ? copyBtnW + 8f : 0f);
+
+        ctx.DrawText(stateLine, res.SmallFont, new Rect(x + 21f, cy + 3f, textW, 16f), res.TextPrimary, DrawTextOptions.Clip);
+
+        string subLine = _syncToastKey is not null
+            ? _loc.UiText(_syncToastKey)
+            : (!string.IsNullOrEmpty(st.LastError)
+                ? st.LastError
+                : (!string.IsNullOrEmpty(st.ActiveRoomId) ? st.ActiveRoomId : (opts.RoomCode.Length > 0 ? opts.RoomCode : "—")));
+        ID2D1SolidColorBrush subBrush = _syncToastKey is not null
+            ? res.HealthGreen
+            : (!string.IsNullOrEmpty(st.LastError) ? res.HealthRed : res.TextMuted);
+        ctx.DrawText(subLine, res.BadgeFont, new Rect(x + 21f, cy + 19f, textW, 14f), subBrush, DrawTextOptions.Clip);
+
+        if (canCopyRoom)
+        {
+            var copyRect = new RectangleF(x + w - copyBtnW - 6f, cy + 7f, copyBtnW, 22f);
+            DrawActionButton(ctx, res, "SYNC_COPY", copyRect, _loc.UiText("SYNC_BTN_COPY"), () =>
+            {
+                string toCopy = !string.IsNullOrEmpty(st.ActiveRoomId) ? st.ActiveRoomId : opts.RoomCode;
+                if (_setClipboard(toCopy))
+                    ShowSyncToast("SYNC_TOAST_COPIED");
+            }, "TIP_SYNC_COPY_T", "TIP_SYNC_COPY_B");
+        }
+        cy += statusH + 8f;
+
+        if (!_showAdvancedSync)
+        {
+            DrawSimpleSyncView(ctx, res, x, cy, w, opts);
+            return;
+        }
+
+        // --- Advanced View Back Link ---
+        DrawActionButton(ctx, res, "SYNC_BACK_SIMPLE", new RectangleF(x, cy, w, 22f),
+            _loc.UiText("SYNC_BTN_SIMPLE"), () =>
+            {
+                CommitActiveTextField();
+                _showAdvancedSync = false;
+            }, "TIP_SYNC_SIMPLE_T", "TIP_SYNC_SIMPLE_B");
+        cy += 22f + 7f;
+
+        // --- Sync Mode (Off / Auto / ManualRoom) ---
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_MODE"));
+        cy += SectionHeaderH + 3f;
+        (SyncMode mode, string labelKey, string tipT, string tipB)[] modes =
+        [
+            (SyncMode.Off, "SYNC_MODE_OFF", "TIP_SYNC_OFF_T", "TIP_SYNC_OFF_B"),
+            (SyncMode.Auto, "SYNC_MODE_AUTO", "TIP_SYNC_AUTO_T", "TIP_SYNC_AUTO_B"),
+            (SyncMode.ManualRoom, "SYNC_MODE_MANUAL", "TIP_SYNC_MANUAL_T", "TIP_SYNC_MANUAL_B")
+        ];
+        DrawSegmentedRow(ctx, res, x, cy, w, "SMOD_", modes.Length,
+            i => _loc.UiText(modes[i].labelKey),
+            i => opts.Mode == modes[i].mode,
+            i =>
+            {
+                opts.Mode = modes[i].mode;
+                if (opts.Mode != SyncMode.Off)
+                    opts.Transport = SyncTransportKind.Relay;
+                _config.Save();
+                _applySyncConfig();
+            },
+            i => (modes[i].tipT, modes[i].tipB));
+        cy += PillH + 5f;
+
+        float labelColW = 74f;
+        float ctrlX = x + labelColW;
+        float ctrlW = w - labelColW;
+        float pasteW = 44f;
+
+        if (opts.Mode == SyncMode.ManualRoom)
+        {
+            ctx.DrawText(_loc.UiText("SYNC_ROOM_CODE"), res.BadgeFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextSecondary, DrawTextOptions.Clip);
+            float btnW = 42f;
+            float boxW = ctrlW - (btnW * 2f) - 8f;
+            DrawTextInputBox(ctx, res, "SYNC_TXT_ROOM", SyncTextField.RoomCode,
+                new RectangleF(ctrlX, cy, boxW, PillH),
+                opts.RoomCode, _loc.UiText("SYNC_ROOM_PLACEHOLDER"),
+                "TIP_SYNC_ROOM_T", "TIP_SYNC_ROOM_B");
+            DrawActionButton(ctx, res, "SYNC_NEW_ROOM", new RectangleF(ctrlX + boxW + 4f, cy, btnW, PillH),
+                _loc.UiText("SYNC_BTN_NEW"), () =>
+                {
+                    opts.RoomCode = SyncProtocol.GenerateRoomCode();
+                    if (_activeTextField == SyncTextField.RoomCode) _editBuffer = opts.RoomCode;
+                    _setClipboard(opts.RoomCode);
+                    ShowSyncToast("SYNC_TOAST_NEW_CODE");
+                    _config.Save();
+                }, "TIP_SYNC_NEW_T", "TIP_SYNC_NEW_B");
+            DrawActionButton(ctx, res, "SYNC_PASTE_ROOM", new RectangleF(ctrlX + boxW + btnW + 8f, cy, btnW, PillH),
+                _loc.UiText("SYNC_BTN_PASTE"), () => PasteIntoField(SyncTextField.RoomCode), "TIP_SYNC_PASTE_T", "TIP_SYNC_PASTE_B");
+            cy += PillH + 6f;
+        }
+        else
+        {
+            ctx.DrawText(_loc.UiText("SYNC_AUTO_HINT"), res.BadgeFont, new Rect(x + 2f, cy, w - 4f, 16f), res.TextMuted, DrawTextOptions.Clip);
+            cy += 16f + 6f;
+        }
+
+        // --- Relay Server (Cloudflare Worker) ---
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_RELAY"));
+        cy += SectionHeaderH + 3f;
+
+        ctx.DrawText(_loc.UiText("SYNC_RELAY_URL"), res.BadgeFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextSecondary, DrawTextOptions.Clip);
+        DrawTextInputBox(ctx, res, "SYNC_TXT_RELAY", SyncTextField.RelayUrl,
+            new RectangleF(ctrlX, cy, ctrlW - pasteW - 4f, PillH),
+            opts.RelayUrl, _loc.UiText("SYNC_RELAY_PLACEHOLDER"),
+            "TIP_SYNC_RELAY_URL_T", "TIP_SYNC_RELAY_URL_B");
+        DrawActionButton(ctx, res, "SYNC_PASTE_RELAY", new RectangleF(ctrlX + ctrlW - pasteW, cy, pasteW, PillH),
+            _loc.UiText("SYNC_BTN_PASTE"), () => PasteIntoField(SyncTextField.RelayUrl), "TIP_SYNC_PASTE_T", "TIP_SYNC_PASTE_B");
+        cy += PillH + 4f;
+
+        ctx.DrawText(_loc.UiText("SYNC_RELAY_TOKEN"), res.BadgeFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextSecondary, DrawTextOptions.Clip);
+        float clrTokW = 22f;
+        float tokBoxW = Math.Max(60f, ctrlW - pasteW - clrTokW - 8f);
+        DrawTextInputBox(ctx, res, "SYNC_TXT_TOKEN", SyncTextField.RelayToken,
+            new RectangleF(ctrlX, cy, tokBoxW, PillH),
+            opts.RelayToken, _loc.UiText("SYNC_TOKEN_PLACEHOLDER"),
+            "TIP_SYNC_TOKEN_T", "TIP_SYNC_TOKEN_B",
+            masked: true);
+        DrawActionButton(ctx, res, "SYNC_PASTE_TOKEN", new RectangleF(ctrlX + tokBoxW + 4f, cy, pasteW, PillH),
+            _loc.UiText("SYNC_BTN_PASTE"), () => PasteIntoField(SyncTextField.RelayToken), "TIP_SYNC_PASTE_T", "TIP_SYNC_PASTE_B");
+        var clrTokRect = new RectangleF(ctrlX + tokBoxW + pasteW + 8f, cy, clrTokW, PillH);
+        _hitTargets.Add(new HitTarget("SYNC_CLR_TOKEN", clrTokRect, () =>
+        {
+            if (_activeTextField == SyncTextField.RelayToken)
+            {
+                _activeTextField = SyncTextField.None;
+                _editBuffer = string.Empty;
+            }
+            opts.RelayToken = string.Empty;
+            _config.Save();
+            if (opts.Mode != SyncMode.Off)
+                _applySyncConfig();
+        }, "TIP_SYNC_TOKEN_CLR_T", "TIP_SYNC_TOKEN_CLR_B"));
+        DrawMiniBtn(ctx, res, "SYNC_CLR_TOKEN", clrTokRect, "✕");
+        cy += PillH + 4f;
+
+        float invGap = 6f;
+        float invBtnW = (w - invGap) * 0.5f;
+        DrawActionButton(ctx, res, "SYNC_PASTE_INVITE", new RectangleF(x, cy, invBtnW, 22f),
+            _loc.UiText("SYNC_BTN_PASTE_INVITE"), () => TryPasteInvite(), "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B");
+        DrawActionButton(ctx, res, "SYNC_COPY_INVITE", new RectangleF(x + invBtnW + invGap, cy, invBtnW, 22f),
+            _loc.UiText("SYNC_BTN_COPY_INVITE"), () => TryCopyInvite(), "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B");
+        cy += 22f + 6f;
+
+        // --- Action Buttons (when Sync != Off) ---
+        if (opts.Mode != SyncMode.Off)
+        {
+            float gap = 5f;
+            float bW = (w - (gap * 2f)) / 3f;
+            float bH = 23f;
+            DrawActionButton(ctx, res, "SYNC_APPLY", new RectangleF(x, cy, bW, bH), _loc.UiText("SYNC_BTN_APPLY"), () =>
+            {
+                CommitActiveTextField();
+                opts.Transport = SyncTransportKind.Relay;
+                _config.Save();
+                _applySyncConfig();
+            }, "TIP_SYNC_APPLY_T", "TIP_SYNC_APPLY_B");
+
+            if (st.IsLocalHost)
+            {
+                DrawActionButton(ctx, res, "SYNC_REL_HOST", new RectangleF(x + bW + gap, cy, bW, bH),
+                    _loc.UiText("SYNC_BTN_RELEASE_HOST"), _releaseHost, "TIP_SYNC_REL_T", "TIP_SYNC_REL_B");
+            }
+            else
+            {
+                DrawActionButton(ctx, res, "SYNC_CLM_HOST", new RectangleF(x + bW + gap, cy, bW, bH),
+                    _loc.UiText("SYNC_BTN_CLAIM_HOST"), _claimHost, "TIP_SYNC_CLM_T", "TIP_SYNC_CLM_B");
+            }
+
+            DrawActionButton(ctx, res, "SYNC_DISC", new RectangleF(x + ((bW + gap) * 2f), cy, bW, bH),
+                _loc.UiText("SYNC_BTN_DISCONNECT"), () =>
+                {
+                    opts.Mode = SyncMode.Off;
+                    _config.Save();
+                    _disconnectSync();
+                }, "TIP_SYNC_DISC_T", "TIP_SYNC_DISC_B");
+            cy += bH + 7f;
+        }
+
+        // --- Independent Client Receive Toggles ---
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_RECEIVE"));
+        cy += SectionHeaderH + 2f;
+
+        const float toggleStep = 20.5f;
+        DrawToggleRow(ctx, res, x, cy, w, "S_AUTOHOST", _loc.UiText("SYNC_OPT_AUTO_HOST"), opts.AutoClaimHost, () =>
+        {
+            opts.AutoClaimHost = !opts.AutoClaimHost;
+            _config.Save();
+        }, "TIP_SYNC_OPT_AUTO_T", "TIP_SYNC_OPT_AUTO_B", rowHeight: toggleStep);
+        cy += toggleStep;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_MON", _loc.UiText("SYNC_OPT_MONSTERS"), opts.ReceiveMonsters, () =>
+        {
+            opts.ReceiveMonsters = !opts.ReceiveMonsters;
+            _config.Save();
+            _refreshSnapshot();
+        }, "TIP_SYNC_OPT_MON_T", "TIP_SYNC_OPT_MON_B", rowHeight: toggleStep);
+        cy += toggleStep;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_DMG", _loc.UiText("SYNC_OPT_DAMAGE"), opts.ReceiveDamage, () =>
+        {
+            opts.ReceiveDamage = !opts.ReceiveDamage;
+            _config.Save();
+            _refreshSnapshot();
+        }, "TIP_SYNC_OPT_DMG_T", "TIP_SYNC_OPT_DMG_B", rowHeight: toggleStep);
+        cy += toggleStep;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_DTH", _loc.UiText("SYNC_OPT_DEATHS"), opts.ReceiveDeaths, () =>
+        {
+            opts.ReceiveDeaths = !opts.ReceiveDeaths;
+            _config.Save();
+            _refreshSnapshot();
+        }, "TIP_SYNC_OPT_DTH_T", "TIP_SYNC_OPT_DTH_B", rowHeight: toggleStep);
+        cy += toggleStep;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_BDG", _loc.UiText("SYNC_OPT_BADGE"), opts.ShowSyncBadge, () =>
+        {
+            opts.ShowSyncBadge = !opts.ShowSyncBadge;
+            _config.Save();
+        }, "TIP_SYNC_OPT_BDG_T", "TIP_SYNC_OPT_BDG_B", rowHeight: toggleStep);
+    }
+
+    private void DrawSimpleSyncView(ID2D1DeviceContext ctx, RenderResources res, float x, float cy, float w, SyncOptions opts)
+    {
+        // --- Quick Invite (Hero 1-click row) ---
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_INVITE"));
+        cy += SectionHeaderH + 4f;
+        float invGap = 6f;
+        float invBtnW = (w - invGap) * 0.5f;
+        DrawActionButton(ctx, res, "SYNC_PASTE_INVITE", new RectangleF(x, cy, invBtnW, 28f),
+            _loc.UiText("SYNC_BTN_PASTE_INVITE"), () => TryPasteInvite(), "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B");
+        DrawActionButton(ctx, res, "SYNC_COPY_INVITE", new RectangleF(x + invBtnW + invGap, cy, invBtnW, 28f),
+            _loc.UiText("SYNC_BTN_COPY_INVITE"), () => TryCopyInvite(), "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B");
+        cy += 28f + 8f;
+
+        // --- Friendly Status & Explanation Card ---
+        float infoH = 46f;
+        var infoRR = new RoundedRectangle(new RectangleF(x, cy, w, infoH), 5f, 5f);
+        ctx.FillRoundedRectangle(infoRR, res.SubBlockBg);
+        ctx.DrawRoundedRectangle(infoRR, res.SubBlockBorder, 0.9f);
+
+        bool configured = !string.IsNullOrEmpty(opts.RelayUrl);
+        string topMsg = configured
+            ? _loc.UiText(!string.IsNullOrEmpty(opts.RelayToken) ? "SYNC_SIMPLE_READY_PRIVATE" : "SYNC_SIMPLE_READY_PUBLIC")
+            : _loc.UiText("SYNC_SIMPLE_UNCONFIGURED_HINT");
+        ctx.DrawText(topMsg, res.SmallFont, new Rect(x + 9f, cy + 5f, w - 18f, 16f),
+            configured ? res.HealthGreen : res.TextSecondary, DrawTextOptions.Clip);
+        ctx.DrawText(_loc.UiText("SYNC_SIMPLE_AUTO_DESC"), res.BadgeFont, new Rect(x + 9f, cy + 20f, w - 18f, 24f),
+            res.TextMuted, DrawTextOptions.Clip);
+        cy += infoH + 10f;
+
+        // --- Master Auto-Sync Toggle ---
+        DrawToggleRow(ctx, res, x, cy, w, "S_SIMPLE_AUTO", _loc.UiText("SYNC_SIMPLE_AUTO_TOGGLE"), opts.Mode != SyncMode.Off, () =>
+        {
+            if (opts.Mode == SyncMode.Off)
+            {
+                if (string.IsNullOrWhiteSpace(opts.RelayUrl))
+                {
+                    ShowSyncToast("SYNC_TOAST_INVITE_ERR");
+                    return;
+                }
+                opts.Transport = SyncTransportKind.Relay;
+                opts.Mode = SyncMode.Auto;
+                _config.Save();
+                _applySyncConfig();
+            }
+            else
+            {
+                opts.Mode = SyncMode.Off;
+                _config.Save();
+                _disconnectSync();
+            }
+        }, "TIP_SYNC_SIMPLE_AUTO_T", "TIP_SYNC_SIMPLE_AUTO_B", rowHeight: 24f);
+        cy += 24f + 10f;
+
+        // --- Clean Receive Toggles ---
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_RECEIVE"));
+        cy += SectionHeaderH + 3f;
+
+        const float step = 22.5f;
+        DrawToggleRow(ctx, res, x, cy, w, "S_MON", _loc.UiText("SYNC_OPT_MONSTERS"), opts.ReceiveMonsters, () =>
+        {
+            opts.ReceiveMonsters = !opts.ReceiveMonsters;
+            _config.Save();
+            _refreshSnapshot();
+        }, "TIP_SYNC_OPT_MON_T", "TIP_SYNC_OPT_MON_B", rowHeight: step);
+        cy += step;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_DMG", _loc.UiText("SYNC_OPT_DAMAGE"), opts.ReceiveDamage, () =>
+        {
+            opts.ReceiveDamage = !opts.ReceiveDamage;
+            _config.Save();
+            _refreshSnapshot();
+        }, "TIP_SYNC_OPT_DMG_T", "TIP_SYNC_OPT_DMG_B", rowHeight: step);
+        cy += step;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_DTH", _loc.UiText("SYNC_OPT_DEATHS"), opts.ReceiveDeaths, () =>
+        {
+            opts.ReceiveDeaths = !opts.ReceiveDeaths;
+            _config.Save();
+            _refreshSnapshot();
+        }, "TIP_SYNC_OPT_DTH_T", "TIP_SYNC_OPT_DTH_B", rowHeight: step);
+        cy += step;
+
+        DrawToggleRow(ctx, res, x, cy, w, "S_BDG", _loc.UiText("SYNC_OPT_BADGE"), opts.ShowSyncBadge, () =>
+        {
+            opts.ShowSyncBadge = !opts.ShowSyncBadge;
+            _config.Save();
+        }, "TIP_SYNC_OPT_BDG_T", "TIP_SYNC_OPT_BDG_B", rowHeight: step);
+        cy += step + 10f;
+
+        // --- Advanced Settings Toggle Button ---
+        DrawActionButton(ctx, res, "SYNC_OPEN_ADV", new RectangleF(x, cy, w, 24f),
+            _loc.UiText("SYNC_BTN_ADVANCED"), () =>
+            {
+                CommitActiveTextField();
+                _showAdvancedSync = true;
+            }, "TIP_SYNC_ADVANCED_T", "TIP_SYNC_ADVANCED_B");
+    }
+
+    private void DrawTextInputBox(
+        ID2D1DeviceContext ctx,
+        RenderResources res,
+        string id,
+        SyncTextField field,
+        RectangleF rect,
+        string storedValue,
+        string placeholder,
+        string tipT,
+        string tipB,
+        bool masked = false)
+    {
+        bool focused = _activeTextField == field;
+        bool hovered = _hoveredId == id;
+        _hitTargets.Add(new HitTarget(id, rect, () => BeginTextEdit(field), tipT, tipB));
+
+        var rr = new RoundedRectangle(rect, 4f, 4f);
+        ctx.FillRoundedRectangle(rr, focused ? res.LocalPlayerHighlight : res.TrackBg);
+        ctx.DrawRoundedRectangle(rr, focused ? res.AlmostReadyBorder : (hovered ? res.DesignBorder : res.PanelBorder), focused ? 1.25f : 0.85f);
+
+        string rawText = focused ? _editBuffer : storedValue;
+        string displayText = masked && rawText.Length > 0
+            ? new string('•', Math.Min(rawText.Length, 20))
+            : rawText;
+        string shown = focused ? (displayText + "|") : displayText;
+        bool isEmpty = !focused && string.IsNullOrEmpty(storedValue);
+        ctx.DrawText(
+            isEmpty ? placeholder : shown,
+            res.BadgeFont,
+            new Rect(rect.X + 5f, rect.Y, Math.Max(10f, rect.Width - 10f), rect.Height),
+            focused ? res.TextPrimary : (isEmpty ? res.TextMuted : res.TextPrimary),
+            DrawTextOptions.Clip
+        );
+    }
+
     private void DrawDamageTab(ID2D1DeviceContext ctx, RenderResources res, float x, float cy, float w)
     {
         DrawToggleRow(ctx, res, x, cy, w, "D_ENABLED", _loc.UiText("SETTINGS_DAMAGE_WIDGET"), _config.DamageWidget.Enabled, () =>
@@ -1090,6 +1995,131 @@ public sealed class DesignSettingsPanel
 
         ctx.DrawText(_loc.UiText("TRAY_LANGUAGE"), res.SmallFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextSecondary, DrawTextOptions.Clip);
         DrawLanguageSelector(ctx, res, ctrlX, cy, ctrlW);
+        cy += PillH + 8f;
+
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SETTINGS_SEC_HOTKEYS"));
+        cy += SectionHeaderH + 4f;
+
+        float actionBtnW = 22f;
+        float hkBtnW = ctrlW - actionBtnW - 3f;
+
+        // Row 1: Primary Design Mode hotkey (replaces ScrollLock)
+        ctx.DrawText(_loc.UiText("SETTINGS_HK_DESIGN"), res.SmallFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextPrimary, DrawTextOptions.Clip);
+        DrawHotkeyCaptureButton(
+            ctx, res, "HK_DESIGN_PRI", new RectangleF(ctrlX, cy, hkBtnW, PillH),
+            HotkeySlot.DesignPrimary, _config.DesignModeVirtualKey, _config.DesignModeModifiers,
+            "TIP_HK_DESIGN_T", "TIP_HK_DESIGN_B");
+        var rstDesignRect = new RectangleF(ctrlX + hkBtnW + 3f, cy, actionBtnW, PillH);
+        _hitTargets.Add(new HitTarget("HK_DESIGN_RST", rstDesignRect, () =>
+        {
+            CancelHotkeyCapture();
+            _config.DesignModeVirtualKey = LiteConfig.DefaultDesignModeVirtualKey;
+            _config.DesignModeModifiers = LiteConfig.DefaultDesignModeModifiers;
+            _config.DesignModeAltVirtualKey = LiteConfig.DefaultDesignModeAltVirtualKey;
+            _config.DesignModeAltModifiers = LiteConfig.DefaultDesignModeAltModifiers;
+            _hotkeyFeedbackKey = _reloadHotkeys() ? null : "SETTINGS_HK_IN_USE";
+            _config.Save();
+        }, "TIP_HK_RST_T", "TIP_HK_RST_B"));
+        DrawMiniBtn(ctx, res, "HK_DESIGN_RST", rstDesignRect, "↺");
+        cy += PillH + 5f;
+
+        // Row 2: 1-click quick presets for keyboards without ScrollLock
+        ctx.DrawText(_loc.UiText("SETTINGS_HK_PRESETS"), res.BadgeFont, new Rect(x, cy, labelColW - 4f, 20f), res.TextMuted, DrawTextOptions.Clip);
+        (string label, uint vk, uint mods)[] presets =
+        [
+            ("ScrLk", Win32.VK_SCROLL, 0),
+            ("F8", Win32.VK_F8, 0),
+            ("Insert", Win32.VK_INSERT, 0),
+            ("Pause", Win32.VK_PAUSE, 0)
+        ];
+        DrawSegmentedRow(ctx, res, ctrlX, cy, ctrlW, "HKP_", presets.Length,
+            i => presets[i].label,
+            i => _config.DesignModeVirtualKey == presets[i].vk && _config.DesignModeModifiers == presets[i].mods,
+            i => ApplyDesignPreset(presets[i].vk, presets[i].mods),
+            _ => ("TIP_HK_PRESETS_T", "TIP_HK_PRESETS_B"));
+        cy += PillH + 5f;
+
+        // Row 3: Alternative Design Mode hotkey (default: Ctrl+Alt+D)
+        ctx.DrawText(_loc.UiText("SETTINGS_HK_DESIGN_ALT"), res.SmallFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextSecondary, DrawTextOptions.Clip);
+        DrawHotkeyCaptureButton(
+            ctx, res, "HK_DESIGN_ALT", new RectangleF(ctrlX, cy, hkBtnW, PillH),
+            HotkeySlot.DesignAlt, _config.DesignModeAltVirtualKey, _config.DesignModeAltModifiers,
+            "TIP_HK_ALT_T", "TIP_HK_ALT_B");
+        var clrAltRect = new RectangleF(ctrlX + hkBtnW + 3f, cy, actionBtnW, PillH);
+        _hitTargets.Add(new HitTarget("HK_ALT_CLR", clrAltRect, () =>
+        {
+            CancelHotkeyCapture();
+            if (_config.DesignModeVirtualKey == 0)
+                return;
+            _config.DesignModeAltVirtualKey = 0;
+            _config.DesignModeAltModifiers = 0;
+            _hotkeyFeedbackKey = _reloadHotkeys() ? null : "SETTINGS_HK_IN_USE";
+            _config.Save();
+        }, "TIP_HK_CLR_T", "TIP_HK_CLR_B"));
+        DrawMiniBtn(ctx, res, "HK_ALT_CLR", clrAltRect, "✕");
+        cy += PillH + 5f;
+
+        // Row 4: Show/Hide Overlay hotkey (default: F9)
+        ctx.DrawText(_loc.UiText("SETTINGS_HK_TOGGLE"), res.SmallFont, new Rect(x, cy, labelColW - 4f, PillH), res.TextSecondary, DrawTextOptions.Clip);
+        DrawHotkeyCaptureButton(
+            ctx, res, "HK_TOGGLE", new RectangleF(ctrlX, cy, hkBtnW, PillH),
+            HotkeySlot.ToggleOverlay, _config.ToggleOverlayVirtualKey, _config.ToggleOverlayModifiers,
+            "TIP_HK_TOGGLE_T", "TIP_HK_TOGGLE_B");
+        var rstToggleRect = new RectangleF(ctrlX + hkBtnW + 3f, cy, actionBtnW, PillH);
+        _hitTargets.Add(new HitTarget("HK_TOGGLE_RST", rstToggleRect, () =>
+        {
+            CancelHotkeyCapture();
+            _config.ToggleOverlayVirtualKey = LiteConfig.DefaultToggleOverlayVirtualKey;
+            _config.ToggleOverlayModifiers = LiteConfig.DefaultToggleOverlayModifiers;
+            _hotkeyFeedbackKey = _reloadHotkeys() ? null : "SETTINGS_HK_IN_USE";
+            _config.Save();
+        }, "TIP_HK_RST_T", "TIP_HK_RST_B"));
+        DrawMiniBtn(ctx, res, "HK_TOGGLE_RST", rstToggleRect, "↺");
+        cy += PillH + 4f;
+
+        if (!string.IsNullOrEmpty(_hotkeyFeedbackKey))
+        {
+            ctx.DrawText(
+                _loc.UiText(_hotkeyFeedbackKey),
+                res.BadgeFont,
+                new Rect(x, cy, w, 14f),
+                res.HealthYellow,
+                DrawTextOptions.Clip
+            );
+        }
+    }
+
+    private void DrawHotkeyCaptureButton(
+        ID2D1DeviceContext ctx,
+        RenderResources res,
+        string id,
+        RectangleF rect,
+        HotkeySlot slot,
+        uint vk,
+        uint mods,
+        string tipT,
+        string tipB)
+    {
+        bool capturing = _capturingSlot == slot;
+        bool hovered = _hoveredId == id;
+
+        _hitTargets.Add(new HitTarget(id, rect, () => BeginHotkeyCapture(slot), tipT, tipB));
+
+        var rr = new RoundedRectangle(rect, 4f, 4f);
+        ctx.FillRoundedRectangle(rr, capturing ? res.LocalPlayerHighlight : (hovered ? res.HeaderBg : res.TrackBg));
+        ctx.DrawRoundedRectangle(rr, capturing ? res.AlmostReadyBorder : (hovered ? res.DesignBorder : res.PanelBorder), capturing ? 1.3f : 0.9f);
+
+        string label = capturing
+            ? _loc.UiText("SETTINGS_HK_PRESS")
+            : (vk == 0 ? _loc.UiText("SETTINGS_HK_NONE") : Win32.FormatHotkey(vk, mods));
+
+        ctx.DrawText(
+            label,
+            res.BadgeFont,
+            new Rect(rect.X + 4f, rect.Y, rect.Width - 8f, rect.Height),
+            capturing ? res.AlmostReadyBorder : (vk == 0 ? res.TextMuted : res.TextPrimary),
+            DrawTextOptions.Clip
+        );
     }
 
     private float DrawWidgetWidthScaleOpacity(

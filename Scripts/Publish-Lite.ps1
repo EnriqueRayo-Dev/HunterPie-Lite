@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Configuration = "Release",
-    [string]$Version = "1.5.0",
+    [string]$Version = "2.0.0",
     [switch]$SkipSelfContained,
     [switch]$SkipSlim,
     [switch]$SkipInstaller

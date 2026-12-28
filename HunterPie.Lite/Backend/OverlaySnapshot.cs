@@ -39,14 +39,15 @@ public sealed record AilmentSnapshot(
     float FallbackHitDelta = 0f,
     bool IsAtResistanceCap = false,
     float LastActiveDuration = 0f,
-    float InitialActiveDuration = 0f)
+    float InitialActiveDuration = 0f,
+    bool AllowHitCountDisplay = true)
 {
     public float Ratio => IsActive
         ? (MaxTimer > 0.001f ? Math.Clamp(Timer / MaxTimer, 0f, 1f) : 0f)
         : (MaxBuildUp > 0.001f ? Math.Clamp(BuildUp / MaxBuildUp, 0f, 1f) : 0f);
 
-    /// <summary>True for Parry (Offset), Mount, and Power Clash which users track by hits needed to trigger.</summary>
-    public bool IsHitCountMechanic => Id is "AILMENT_OFFSET" or "AILMENT_MOUNT" or "AILMENT_POWERCLASH";
+    /// <summary>True ONLY for Parry (Offset) and Power Clash when solo hit-count estimation is allowed. Mount always displays true %.</summary>
+    public bool IsHitCountMechanic => AllowHitCountDisplay && Id is "AILMENT_OFFSET" or "AILMENT_POWERCLASH";
 
     /// <summary>True for Flash and Traps where practical usefulness is governed by shrinking active duration.</summary>
     public bool IsDurationDecayControl => Id is "AILMENT_FLASH" or "AILMENT_SHOCKTRAP" or "AILMENT_PITFALLTRAP" or "AILMENT_VINETRAP" or "AILMENT_FELYNETRAP";

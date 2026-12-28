@@ -1,4 +1,3 @@
-using HunterPie.Core.Client.Configuration.Enums;
 using HunterPie.Core.Domain.Mapper;
 using HunterPie.Core.Domain.Mapper.Internal;
 using HunterPie.Core.Domain.Process.Events;
@@ -16,12 +15,11 @@ using HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Game;
 using HunterPie.Integrations.Datasources.MonsterHunterWilds.Process;
 using HunterPie.Lite.Config;
 using HunterPie.Lite.Localization;
+using HunterPie.Lite.Native;
 using HunterPie.Platforms.Windows.Memory;
 using HunterPie.Platforms.Windows.Process;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Numerics;
-using System.Runtime.CompilerServices;
 
 namespace HunterPie.Lite.Backend;
 
@@ -36,7 +34,6 @@ namespace HunterPie.Lite.Backend;
 public sealed class WildsBackendHost : IDisposable
 {
     private const double ActiveCombatIdlePauseSec = 10.0;
-    private const float BreakableVisibleThreshold = (1f / 3f) + 0.002f;
 
     private sealed class MemberDpsState
     {
@@ -47,52 +44,15 @@ public sealed class WildsBackendHost : IDisposable
         public double ActiveCombatSec;
     }
 
-    /// <summary>
-    /// Tracks first-seen pill slot order per monster instance so once an ailment or breakable part
-    /// appears on screen it keeps its exact position instead of shifting around as others appear/decay.
-    /// </summary>
-    private sealed class MonsterSlotMemory
-    {
-        public Dictionary<string, int> AilmentSlots { get; } = new(StringComparer.Ordinal);
-        public Dictionary<string, int> PartSlots { get; } = new(StringComparer.Ordinal);
-        public int NextAilmentSlot;
-        public int NextPartSlot;
-    }
-
-    private static readonly Dictionary<string, int> AilmentFixedOrder = new(StringComparer.Ordinal)
-    {
-        ["AILMENT_OFFSET"] = 1,
-        ["AILMENT_MOUNT"] = 2,
-        ["AILMENT_POWERCLASH"] = 3,
-        ["AILMENT_SHOCKTRAP"] = 4,
-        ["AILMENT_PITFALLTRAP"] = 5,
-        ["AILMENT_VINETRAP"] = 6,
-        ["AILMENT_FELYNETRAP"] = 7,
-        ["AILMENT_FLASH"] = 8,
-        ["AILMENT_PARALYSIS"] = 9,
-        ["AILMENT_STUN"] = 10,
-        ["AILMENT_SLEEP"] = 11,
-        ["AILMENT_POISON"] = 12,
-        ["AILMENT_BLAST"] = 13,
-        ["AILMENT_EXHAUST"] = 14,
-        ["AILMENT_TRANQUILIZE"] = 15,
-        ["AILMENT_CONVERT_ELEMENT"] = 16,
-        ["AILMENT_FLAYER_PL1"] = 17,
-        ["AILMENT_FLAYER_PL2"] = 18,
-        ["AILMENT_FLAYER_PL3"] = 19,
-        ["AILMENT_FLAYER_PL4"] = 20
-    };
-
     private readonly ILogger _logger = LoggerFactory.Create();
     private readonly LiteConfig _config;
     private readonly LiteLocalizationRepository _localization;
+    private readonly SnapshotProjector _projector;
     private readonly LiteScanService _scanService;
     private readonly MHWildsProcessAttachStrategy _attachStrategy;
     private readonly WindowsProcessWatcher _watcher;
     private readonly DemoDataGenerator _demoGenerator;
 
-    private readonly ConcurrentDictionary<string, (float val, int count, long lastMs)> _activityTracker = new(StringComparer.Ordinal);
-    private readonly ConditionalWeakTable<IMonster, MonsterSlotMemory> _monsterSlotMemories = new();
     private readonly object _stateLock = new();
 
     private readonly Stopwatch _wallClock = Stopwatch.StartNew();
@@ -108,7 +68,11 @@ public sealed class WildsBackendHost : IDisposable
     private int _lastRawTotalDamage;
     private int _lastTotalDamage;
     private bool _hadLivingTargetMonster;
-    private DamageSnapshot? _postQuestDamageSnapshot;
+    private RawPartyState? _postQuestRawParty;
+    private RawHuntSnapshot _latestRawSnapshot = RawHuntSnapshot.Empty;
+    private LocalClientContext? _latestLocalContext;
+    private Func<RawHuntSnapshot, LocalClientContext, RawHuntSnapshot>? _snapshotMerger;
+    private string? _lastLoggedAutoRoomKey;
 
     private MHWildsContext? _context;
     private MHWildsMonsterTargetKeyManager? _targetKeyManager;
@@ -130,14 +94,26 @@ public sealed class WildsBackendHost : IDisposable
     public event Action<BackendConnectionState, string>? ConnectionStateChanged;
 
     public OverlaySnapshot LatestSnapshot => _latestSnapshot;
+    public RawHuntSnapshot LatestRawSnapshot => _latestRawSnapshot;
+    public LocalClientContext? LatestLocalContext => _latestLocalContext;
     public bool IsDemoMode => _isDemoMode;
+
+    public event Action<RawHuntSnapshot, LocalClientContext>? RawSnapshotCaptured;
+
+    public void SetSnapshotMerger(Func<RawHuntSnapshot, LocalClientContext, RawHuntSnapshot>? merger)
+    {
+        _snapshotMerger = merger;
+        ForceRefreshSnapshot();
+    }
 
     public WildsBackendHost(LiteConfig config, LiteLocalizationRepository localization, bool startInDemoMode = false)
     {
         _config = config;
         _localization = localization;
+        _projector = new SnapshotProjector(config, localization);
         _isDemoMode = startInDemoMode;
         _demoGenerator = new DemoDataGenerator(localization);
+        HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.SkipPartyMemberStatusReads = true;
 
         RegisterXmlMappers();
 
@@ -226,7 +202,7 @@ public sealed class WildsBackendHost : IDisposable
             }
 
             ResetCombatTimersUnsafe();
-            _postQuestDamageSnapshot = null;
+            _postQuestRawParty = null;
             _awaitingNewOpenWorldFight = false;
             _frozenRawTotalDamage = 0;
             _engagedOpenWorldKeys.Clear();
@@ -250,9 +226,49 @@ public sealed class WildsBackendHost : IDisposable
     {
         _lastSnapshotDigest = 0;
         if (_isDemoMode)
-            PublishSnapshot(_demoGenerator.BuildSnapshot(), force: true);
+            PublishDemoTick(force: true);
         else
             OnScanTickCompleted(_scanService.ElapsedTime.Value);
+    }
+
+    /// <summary>
+    /// Fast, thread-safe re-projection invoked when a remote Host state arrives over WebSocket:
+    /// reuses the latest already-captured local snapshot without re-scanning game memory, racing timers,
+    /// or forcing redundant DWM redraws on identical heartbeats.
+    /// </summary>
+    public void ReprojectFromRemoteUpdate()
+    {
+        if (_disposed || _isDemoMode)
+            return;
+
+        RawHuntSnapshot localRaw = Volatile.Read(ref _latestRawSnapshot);
+        LocalClientContext? localCtx = Volatile.Read(ref _latestLocalContext);
+        if (localCtx is null || localCtx.ConnectionState != BackendConnectionState.Attached)
+            return;
+
+        LocalClientContext freshCtx = localCtx with { SnapshotTimestampMs = Environment.TickCount64 };
+        RawHuntSnapshot effectiveRaw = _snapshotMerger is { } merger
+            ? merger(localRaw, freshCtx)
+            : localRaw;
+
+        OverlaySnapshot snapshot = _projector.Project(effectiveRaw, freshCtx);
+        PublishSnapshot(snapshot, force: false);
+    }
+
+    private void PublishDemoTick(bool force)
+    {
+        RawHuntSnapshot raw = _demoGenerator.BuildRawSnapshot(out LocalClientContext localCtx);
+        _latestRawSnapshot = raw;
+        _latestLocalContext = localCtx;
+
+        RawSnapshotCaptured?.Invoke(raw, localCtx);
+
+        RawHuntSnapshot effectiveRaw = _snapshotMerger is { } merger
+            ? merger(raw, localCtx)
+            : raw;
+
+        OverlaySnapshot snapshot = _projector.Project(effectiveRaw, localCtx);
+        PublishSnapshot(snapshot, force);
     }
 
     private void StartDemoLoop()
@@ -262,13 +278,13 @@ public sealed class WildsBackendHost : IDisposable
         _statusDetail = "DEMO";
         ConnectionStateChanged?.Invoke(_connectionState, _statusDetail);
 
-        PublishSnapshot(_demoGenerator.BuildSnapshot(), force: true);
+        PublishDemoTick(force: true);
         _demoTimer = new Timer(_ =>
         {
             if (!_isDemoMode || _disposed)
                 return;
 
-            PublishSnapshot(_demoGenerator.BuildSnapshot(), force: false);
+            PublishDemoTick(force: false);
         }, null, 250, 250);
     }
 
@@ -319,7 +335,8 @@ public sealed class WildsBackendHost : IDisposable
                 HookMonsterLifecycle(existing);
 
             ResetCombatTimersUnsafe();
-            _activityTracker.Clear();
+            _projector.ClearTransientState();
+            _lastLoggedAutoRoomKey = null;
             _scanService.Start();
         }
 
@@ -350,7 +367,7 @@ public sealed class WildsBackendHost : IDisposable
                 && (_targetKeyManager?.AnyQuestTargetIn(_engagedOpenWorldKeys) ?? false);
 
             _damageResetBaseline.Clear();
-            _postQuestDamageSnapshot = null;
+            _postQuestRawParty = null;
             _awaitingNewOpenWorldFight = false;
             _frozenRawTotalDamage = 0;
 
@@ -369,8 +386,8 @@ public sealed class WildsBackendHost : IDisposable
             // Lock DPS timer frozen immediately on quest completion (covers BOTH kill and capture cleanly!)
             _questEndedFreeze = true;
             FreezeCombatTimerUnsafe(useLastHitTimestamp: false);
-            if (_latestSnapshot.Damage.TotalDamage > 0)
-                _postQuestDamageSnapshot = _latestSnapshot.Damage;
+            if (_latestRawSnapshot.Party.Members.Any(static m => m.Damage > 0))
+                _postQuestRawParty = _latestRawSnapshot.Party;
             _awaitingNewOpenWorldFight = true;
             _frozenRawTotalDamage = _lastRawTotalDamage;
             _engagedOpenWorldKeys.Clear();
@@ -386,10 +403,11 @@ public sealed class WildsBackendHost : IDisposable
             {
                 ResetCombatTimersUnsafe();
                 _damageResetBaseline.Clear();
-                _postQuestDamageSnapshot = null;
+                _postQuestRawParty = null;
                 _awaitingNewOpenWorldFight = false;
                 _frozenRawTotalDamage = 0;
                 _engagedOpenWorldKeys.Clear();
+                _projector.ClearTransientState();
             }
         }
     }
@@ -481,7 +499,7 @@ public sealed class WildsBackendHost : IDisposable
 
         if (mode == OpenWorldDamageResetMode.ResetImmediatelyOnKill)
         {
-            _postQuestDamageSnapshot = null;
+            _postQuestRawParty = null;
             _damageResetBaseline.Clear();
             ResetCombatTimersUnsafe();
             _awaitingNewOpenWorldFight = true;
@@ -491,8 +509,8 @@ public sealed class WildsBackendHost : IDisposable
         }
         else // ResetOnNextMonster (Default)
         {
-            if (_latestSnapshot.Damage.TotalDamage > 0)
-                _postQuestDamageSnapshot = _latestSnapshot.Damage;
+            if (_latestRawSnapshot.Party.Members.Any(static m => m.Damage > 0))
+                _postQuestRawParty = _latestRawSnapshot.Party;
             _awaitingNewOpenWorldFight = true;
             _frozenRawTotalDamage = _lastRawTotalDamage;
             _engagedOpenWorldKeys.Clear();
@@ -604,16 +622,27 @@ public sealed class WildsBackendHost : IDisposable
 
         long nowMs = Environment.TickCount64;
         nint gameHwnd = IntPtr.Zero;
-        try { gameHwnd = proc.SystemProcess.MainWindowHandle; } catch { }
+        try
+        {
+            gameHwnd = proc.SystemProcess.MainWindowHandle;
+            if (gameHwnd == IntPtr.Zero || !Win32.IsWindow(gameHwnd))
+            {
+                proc.SystemProcess.Refresh();
+                gameHwnd = proc.SystemProcess.MainWindowHandle;
+            }
+        }
+        catch { }
 
         bool isInQuest = game.Quest is not null;
+        int questId = game.Quest?.Id ?? 0;
+        int stageId = game.Player.StageId;
         bool isInHuntingZone = game.Player.InHuntingZone || isInQuest;
 
         if (!isInHuntingZone)
         {
             lock (_stateLock)
             {
-                _postQuestDamageSnapshot = null;
+                _postQuestRawParty = null;
                 _awaitingNewOpenWorldFight = false;
                 _frozenRawTotalDamage = 0;
                 _damageResetBaseline.Clear();
@@ -623,8 +652,14 @@ public sealed class WildsBackendHost : IDisposable
             }
         }
 
-        // --- 1. Select & filter living monsters according to TargetFilter ---
-        List<MonsterSnapshot> monsterSnapshots = BuildFilteredMonsters(game, targetService, isInQuest, nowMs);
+        // --- 1. Capture neutral raw monster states + local targeting info ---
+        List<RawMonsterState> rawMonsters = BuildRawMonsters(
+            game,
+            targetService,
+            out int lockedTargetKey,
+            out int lockedMonsterId,
+            out int inferredTargetKey,
+            out int inferredMonsterId);
 
         // Detect transition from having living quest/engaged monster -> none left (backup freeze for kills/captures)
         bool hasLivingNow = HasLivingQuestOrEngagedMonster(game);
@@ -637,8 +672,15 @@ public sealed class WildsBackendHost : IDisposable
                 _hadLivingTargetMonster = true;
         }
 
-        // --- 2. Build Party / Real First-Hit-to-Death/Capture DPS snapshot ---
-        DamageSnapshot damageSnapshot = BuildDamageSnapshot(game, isInQuest, isInHuntingZone);
+        // --- 2. Capture neutral raw party/damage state + local player identity ---
+        RawPartyState rawParty = BuildRawPartyState(
+            game,
+            isInQuest,
+            isInHuntingZone,
+            questId,
+            stageId,
+            out string localPlayerName,
+            out int localPlayerSlot);
 
         float cacheHitPct = 0f;
         if (mem is not null)
@@ -649,171 +691,239 @@ public sealed class WildsBackendHost : IDisposable
                 cacheHitPct = (hits * 100f) / totalReads;
         }
 
-        var snapshot = new OverlaySnapshot(
+        var rawSnapshot = new RawHuntSnapshot(
+            IsInHuntingZone: isInHuntingZone,
+            IsInQuest: isInQuest,
+            QuestId: questId,
+            StageId: stageId,
+            Monsters: rawMonsters,
+            Party: rawParty,
+            TimestampMs: nowMs
+        );
+
+        var localContext = new LocalClientContext(
             ConnectionState: BackendConnectionState.Attached,
             StatusDetail: _statusDetail,
             GameWindowHandle: gameHwnd,
             IsGameFocused: _isGameFocused,
             IsInHuntingZone: isInHuntingZone,
-            IsInQuest: isInQuest,
             IsGameUiOpen: game.IsHudOpen,
-            Monsters: monsterSnapshots,
-            Damage: damageSnapshot,
+            StageId: stageId,
+            LocalPlayerName: localPlayerName,
+            LocalPlayerSlot: localPlayerSlot,
+            LocalWeapon: game.Player.Weapon.Id,
+            LockedMonsterTargetKey: lockedTargetKey,
+            LockedMonsterId: lockedMonsterId,
+            InferredMonsterTargetKey: inferredTargetKey,
+            InferredMonsterId: inferredMonsterId,
             LastScanMicroseconds: elapsedMicroseconds,
             CacheHitPercent: cacheHitPct,
             SnapshotTimestampMs: nowMs
         );
 
+        Volatile.Write(ref _latestRawSnapshot, rawSnapshot);
+        Volatile.Write(ref _latestLocalContext, localContext);
+
+        // Lightweight read-only diagnostic log on auto-room changes (verifies Slot 0 in live multiplayer)
+        AutoRoomIdentity? autoRoom = AutoRoomKeyCalculator.TryCompute(rawSnapshot, localContext);
+        string? autoRoomKey = autoRoom?.RoomId;
+        if (!string.Equals(autoRoomKey, _lastLoggedAutoRoomKey, StringComparison.Ordinal))
+        {
+            _lastLoggedAutoRoomKey = autoRoomKey;
+            if (autoRoom is { } r)
+            {
+                _logger.Info($"[SyncDiag] AutoRoom={r.RoomId} Quest={rawSnapshot.QuestId} Stage={rawSnapshot.StageId} Self={localContext.LocalPlayerName}(Slot {localContext.LocalPlayerSlot}) Leader={r.LeaderName} Humans={r.HumanMemberCount} IsLocalLeader={r.IsLocalLeader}");
+            }
+        }
+
+        RawSnapshotCaptured?.Invoke(rawSnapshot, localContext);
+
+        RawHuntSnapshot effectiveRaw = _snapshotMerger is { } merger
+            ? merger(rawSnapshot, localContext)
+            : rawSnapshot;
+
+        OverlaySnapshot snapshot = _projector.Project(effectiveRaw, localContext);
         PublishSnapshot(snapshot, force: false);
     }
 
-    private List<MonsterSnapshot> BuildFilteredMonsters(
+    private static List<RawMonsterState> BuildRawMonsters(
         MHWildsGame game,
         WeightedTargetDetectionService? targetService,
-        bool isInQuest,
-        long nowMs)
+        out int lockedTargetKey,
+        out int lockedMonsterId,
+        out int inferredTargetKey,
+        out int inferredMonsterId)
     {
-        var alive = new List<(IMonster monster, bool isLockedOn, bool isQuestTarget, bool isInferred)>(game.Monsters.Count);
+        lockedTargetKey = 0;
+        lockedMonsterId = 0;
+        inferredTargetKey = 0;
+        inferredMonsterId = 0;
+
+        if (game.Monsters.Count == 0)
+            return [];
+
+        var result = new List<RawMonsterState>(game.Monsters.Count);
         foreach (IMonster m in game.Monsters)
         {
-            if (m.MaxHealth <= 1f || m.Health <= 0f)
+            if (m.MaxHealth <= 1f)
                 continue;
 
-            bool isDead = m is MHWildsMonster wm && wm.IsDeadOrCaptured;
-            if (isDead)
-                continue;
+            MHWildsMonster? wildsMonster = m as MHWildsMonster;
+            int targetKey = wildsMonster?.TargetKey ?? 0;
+            bool isDead = (wildsMonster?.IsDeadOrCaptured ?? false) || m.Health <= 0f;
+            bool isQuestTarget = wildsMonster?.IsQuestTarget ?? false;
 
-            bool isLockedOn = m.Target == Target.Self || m.ManualTarget == Target.Self;
-            bool isQuestTarget = m is MHWildsMonster wildsM && wildsM.IsQuestTarget;
-            bool isInferred = targetService is not null && targetService.Infer(m) == Target.Self;
-
-            alive.Add((m, isLockedOn, isQuestTarget, isInferred));
-        }
-
-        if (alive.Count == 0)
-            return [];
-
-        var selected = new List<(IMonster monster, bool isLockedOn, bool isQuestTarget)>(3);
-        MonsterTargetFilter filter = _config.MonsterOptions.TargetFilter;
-
-        switch (filter)
-        {
-            case MonsterTargetFilter.LockOnOnly:
-                foreach (var entry in alive)
+            if (!isDead)
+            {
+                bool isLockedOn = m.Target == Target.Self || m.ManualTarget == Target.Self;
+                if (isLockedOn && lockedMonsterId == 0)
                 {
-                    if (entry.isLockedOn)
-                        selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
-                }
-                break;
-
-            case MonsterTargetFilter.MarkedAndQuest:
-                foreach (var entry in alive)
-                {
-                    if (entry.isLockedOn)
-                        selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
+                    lockedTargetKey = targetKey;
+                    lockedMonsterId = m.Id;
                 }
 
-                if (selected.Count == 0 && isInQuest)
+                if (inferredMonsterId == 0 && targetService is not null && targetService.Infer(m) == Target.Self)
                 {
-                    foreach (var entry in alive)
-                    {
-                        if (entry.isQuestTarget)
-                            selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
-                    }
+                    inferredTargetKey = targetKey;
+                    inferredMonsterId = m.Id;
                 }
+            }
 
-                if (selected.Count == 0)
-                {
-                    foreach (var entry in alive)
-                    {
-                        bool damaged = entry.monster.Health < entry.monster.MaxHealth - 1f;
-                        if (entry.isInferred && damaged)
-                        {
-                            selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
-                            break;
-                        }
-                    }
-                }
-                break;
-
-            case MonsterTargetFilter.AutoInfer:
-                foreach (var entry in alive)
-                {
-                    if (entry.isLockedOn)
-                        selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
-                }
-                if (selected.Count == 0)
-                {
-                    foreach (var entry in alive)
-                    {
-                        if (entry.isInferred)
-                        {
-                            selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
-                            break;
-                        }
-                    }
-                }
-                break;
-
-            case MonsterTargetFilter.All:
-            default:
-                foreach (var entry in alive)
-                    selected.Add((entry.monster, entry.isLockedOn, entry.isQuestTarget));
-                break;
-        }
-
-        if (selected.Count == 0)
-            return [];
-
-        Weapon localWeapon = game.Player.Weapon.Id;
-        var snapshots = new List<MonsterSnapshot>(selected.Count);
-        foreach (var (monster, isLockedOn, isQuestTarget) in selected)
-        {
-            snapshots.Add(new MonsterSnapshot(
-                Id: monster.Id,
-                Name: monster.Name,
-                Health: Math.Max(0f, monster.Health),
-                MaxHealth: monster.MaxHealth,
-                CaptureThreshold: monster.CaptureThreshold,
-                IsEnraged: monster.IsEnraged,
-                EnrageTimer: monster.Enrage.Timer,
-                EnrageMaxTimer: monster.Enrage.MaxTimer,
-                Crown: monster.Crown,
-                IsTargeted: isLockedOn,
+            result.Add(new RawMonsterState(
+                TargetKey: targetKey,
+                MonsterId: m.Id,
+                Variant: m.Variant,
+                Health: Math.Max(0f, m.Health),
+                MaxHealth: m.MaxHealth,
+                CaptureThreshold: m.CaptureThreshold,
+                IsEnraged: m.IsEnraged,
+                EnrageTimer: m.Enrage.Timer,
+                EnrageMaxTimer: m.Enrage.MaxTimer,
+                Crown: m.Crown,
                 IsQuestTarget: isQuestTarget,
-                Parts: BuildPartSnapshots(monster, nowMs),
-                Ailments: BuildAilmentSnapshots(monster, localWeapon, nowMs),
-                Weaknesses: monster.Weaknesses
+                IsDeadOrCaptured: isDead,
+                Parts: BuildRawPartStates(m),
+                Ailments: BuildRawAilmentStates(m),
+                Weaknesses: m.Weaknesses,
+                FallbackName: m.Name
             ));
         }
 
-        snapshots.Sort(static (a, b) =>
-        {
-            int t = b.IsTargeted.CompareTo(a.IsTargeted);
-            if (t != 0) return t;
-            int q = b.IsQuestTarget.CompareTo(a.IsQuestTarget);
-            return q != 0 ? q : b.MaxHealth.CompareTo(a.MaxHealth);
-        });
-
-        return snapshots;
+        return result;
     }
 
-    private DamageSnapshot BuildDamageSnapshot(MHWildsGame game, bool isInQuest, bool isInHuntingZone)
+    private static List<RawPartState> BuildRawPartStates(IMonster monster)
     {
-        var rawMembers = new List<IPartyMember>(4);
-        foreach (IPartyMember m in game.Player.Party.Members)
+        IReadOnlyList<MHWildsMonsterPart>? fastParts = monster is MHWildsMonster wildsMonster
+            ? wildsMonster.PartsList
+            : null;
+
+        int count = fastParts?.Count ?? monster.Parts.Count;
+        if (count == 0)
+            return [];
+
+        var result = new List<RawPartState>(count);
+        IEnumerable<IMonsterPart> source = fastParts is not null ? fastParts : monster.Parts;
+        foreach (IMonsterPart part in source)
         {
-            if (!_config.DamageOptions.ShowNpcMembers && m.Type == MemberType.Companion)
-                continue;
-            rawMembers.Add(m);
+            MHWildsMonsterPart? wildsPart = part as MHWildsMonsterPart;
+            bool isSeverable = part.Type == PartType.Severable;
+            float current = isSeverable ? part.Sever : part.Health;
+            float max = isSeverable ? part.MaxSever : part.MaxHealth;
+            int breaks = isSeverable ? (wildsPart?.SeverBreaks ?? part.Count) : part.Count;
+            int maxBreaks = wildsPart?.MaxBreaks ?? 1;
+            bool isFullyBroken = wildsPart?.IsFullyBroken ?? false;
+
+            result.Add(new RawPartState(
+                Id: part.Id,
+                Type: part.Type,
+                Current: Math.Max(0f, current),
+                Max: max,
+                Breaks: breaks,
+                MaxBreaks: maxBreaks,
+                IsFullyBroken: isFullyBroken
+            ));
         }
 
+        return result;
+    }
+
+    private static List<RawAilmentState> BuildRawAilmentStates(IMonster monster)
+    {
+        IReadOnlyList<MHWildsMonsterAilment>? fastAilments = monster is MHWildsMonster wildsMonster
+            ? wildsMonster.AilmentsList
+            : null;
+
+        int count = fastAilments?.Count ?? monster.Ailments.Count;
+        if (count == 0)
+            return [];
+
+        var result = new List<RawAilmentState>(Math.Min(count, 24));
+        IEnumerable<IMonsterAilment> source = fastAilments is not null ? fastAilments : monster.Ailments;
+        foreach (IMonsterAilment ailment in source)
+        {
+            if (ailment.Id.StartsWith("unk", StringComparison.OrdinalIgnoreCase)
+                || ailment.Id == "AILMENT_ENRAGE"
+                || ailment.Id == "AILMENT_DUNG")
+            {
+                continue;
+            }
+
+            MHWildsMonsterAilment? wildsAilment = ailment as MHWildsMonsterAilment;
+            bool isActive = ailment.Timer > 0.05f || (wildsAilment?.IsActiveFlag ?? false);
+
+            result.Add(new RawAilmentState(
+                Id: ailment.Id,
+                BuildUp: ailment.BuildUp,
+                MaxBuildUp: ailment.MaxBuildUp,
+                Timer: ailment.Timer,
+                MaxTimer: ailment.MaxTimer,
+                Counter: ailment.Counter,
+                IsActive: isActive,
+                LastHitDelta: wildsAilment?.LastHitDelta ?? 0f,
+                InferredProcDelta: wildsAilment?.InferredProcDelta ?? 0f,
+                IsAtResistanceCap: wildsAilment?.IsAtResistanceCap ?? false,
+                LastActiveDuration: wildsAilment?.LastActiveDuration ?? 0f,
+                InitialActiveDuration: wildsAilment?.InitialActiveDuration ?? 0f
+            ));
+        }
+
+        return result;
+    }
+
+    private RawPartyState BuildRawPartyState(
+        MHWildsGame game,
+        bool isInQuest,
+        bool isInHuntingZone,
+        int questId,
+        int stageId,
+        out string localPlayerName,
+        out int localPlayerSlot)
+    {
+        // Always capture ALL party members (humans + NPCs) in raw snapshots so every synced client
+        // can apply its own ShowNpcMembers preference locally.
+        var rawMembers = new List<IPartyMember>(4);
+        foreach (IPartyMember m in game.Player.Party.Members)
+            rawMembers.Add(m);
+
+        localPlayerName = game.Player.Name?.Trim() ?? string.Empty;
+        localPlayerSlot = -1;
         int rawTotalDamage = 0;
+
         for (int i = 0; i < rawMembers.Count; i++)
-            rawTotalDamage += Math.Max(0, rawMembers[i].Damage);
+        {
+            IPartyMember m = rawMembers[i];
+            rawTotalDamage += Math.Max(0, m.Damage);
+
+            if (m.IsMyself && localPlayerSlot < 0)
+            {
+                localPlayerSlot = m.Slot;
+                if (string.IsNullOrEmpty(localPlayerName) && !string.IsNullOrWhiteSpace(m.Name))
+                    localPlayerName = m.Name.Trim();
+            }
+        }
 
         double nowSec = _wallClock.Elapsed.TotalSeconds;
-        DpsTimerMode timerMode = _config.DamageOptions.TimerMode;
 
         // Track currently engaged living open-world monsters so Alma's seamless quest promotion preserves DPS timer
         if (!isInQuest)
@@ -844,17 +954,17 @@ public sealed class WildsBackendHost : IDisposable
                         _frozenRawTotalDamage = 0;
                         _damageResetBaseline.Clear();
                         _lastRawTotalDamage = 0;
-                        if (_postQuestDamageSnapshot is { TotalDamage: > 0 } preserved)
+                        if (_postQuestRawParty is { } preserved && preserved.Members.Any(static m => m.Damage > 0))
                             return preserved;
-                        return BuildEmptyPartyDamageSnapshot(rawMembers, game);
+                        return BuildEmptyRawPartyState(rawMembers, game, isInQuest, questId, stageId);
                     }
 
                     // Still seeing the exact stale raw total for 1 scan tick before GetPartyAsync drops old TargetKey
                     if (_frozenRawTotalDamage > 0 && rawTotalDamage == _frozenRawTotalDamage)
                     {
-                        if (_postQuestDamageSnapshot is { TotalDamage: > 0 } preserved)
+                        if (_postQuestRawParty is { } preserved && preserved.Members.Any(static m => m.Damage > 0))
                             return preserved;
-                        return BuildEmptyPartyDamageSnapshot(rawMembers, game);
+                        return BuildEmptyRawPartyState(rawMembers, game, isInQuest, questId, stageId);
                     }
 
                     // Fresh damage on a NEW living open-world monster detected! Start a clean new fight at 00:00!
@@ -866,13 +976,13 @@ public sealed class WildsBackendHost : IDisposable
                     {
                         _awaitingNewOpenWorldFight = false;
                         _questEndedFreeze = false;
-                        _postQuestDamageSnapshot = null;
+                        _postQuestRawParty = null;
                         _frozenRawTotalDamage = 0;
                         _damageResetBaseline.Clear();
                         ResetCombatTimersUnsafe();
                     }
                 }
-                else if (rawTotalDamage == 0 && _postQuestDamageSnapshot is { TotalDamage: > 0 } preserved)
+                else if (rawTotalDamage == 0 && _postQuestRawParty is { } preserved && preserved.Members.Any(static m => m.Damage > 0))
                 {
                     return preserved;
                 }
@@ -945,18 +1055,17 @@ public sealed class WildsBackendHost : IDisposable
                 ?? (_combatFirstHitClockSec is { } start ? Math.Max(0.0, nowSec - start) : 0.0);
         }
 
-        var memberSnapshots = new List<PartyMemberSnapshot>(rawMembers.Count);
+        var memberStates = new List<RawPartyMemberState>(rawMembers.Count);
         for (int i = 0; i < rawMembers.Count; i++)
         {
             IPartyMember m = rawMembers[i];
             int dmg = adjustedDamages[i];
-            float pct = totalDamage > 0 ? (float)dmg / totalDamage : 0f;
             string memberKey = $"{m.Slot}:{m.Name}:{m.Type}";
+            float firstHitOffsetSec = 0f;
+            float activeCombatSec = 1f;
 
-            float dps = 0f;
             if (dmg > 0)
             {
-                double denomSec;
                 lock (_stateLock)
                 {
                     if (!_memberDpsStates.TryGetValue(memberKey, out MemberDpsState? state))
@@ -986,12 +1095,9 @@ public sealed class WildsBackendHost : IDisposable
                             state.ActiveCombatSec += deltaClock;
                     }
 
-                    denomSec = timerMode == DpsTimerMode.ActiveCombatOnly
-                        ? Math.Max(1.0, state.ActiveCombatSec)
-                        : Math.Max(1.0, currentCombatElapsedSec - state.FirstHitOffsetSec);
+                    firstHitOffsetSec = (float)state.FirstHitOffsetSec;
+                    activeCombatSec = (float)state.ActiveCombatSec;
                 }
-
-                dps = (float)(dmg / denomSec);
             }
             else
             {
@@ -999,368 +1105,76 @@ public sealed class WildsBackendHost : IDisposable
                     _memberDpsStates.Remove(memberKey);
             }
 
-            memberSnapshots.Add(new PartyMemberSnapshot(
+            bool isNpc = m.Type == MemberType.Companion;
+            memberStates.Add(new RawPartyMemberState(
                 Name: string.IsNullOrWhiteSpace(m.Name) ? $"Hunter {m.Slot + 1}" : m.Name,
                 Weapon: m.Weapon,
-                WeaponName: _localization.LocalizeWeapon(m.Weapon),
                 Damage: dmg,
-                Dps: dps,
-                Percentage: pct,
                 Slot: m.Slot,
-                IsMyself: m.IsMyself,
-                IsNpc: m.Type == MemberType.Companion
+                IsNpc: isNpc,
+                IsQuestLeader: m.Slot == 0 && !isNpc,
+                FirstHitOffsetSec: firstHitOffsetSec,
+                ActiveCombatSec: activeCombatSec
             ));
         }
-
-        memberSnapshots.Sort(static (a, b) =>
-        {
-            int dmgCmp = b.Damage.CompareTo(a.Damage);
-            return dmgCmp != 0 ? dmgCmp : a.Slot.CompareTo(b.Slot);
-        });
 
         int deaths = game.Quest?.Deaths ?? 0;
         int maxDeaths = game.Quest?.MaxDeaths ?? 0;
 
-        var result = new DamageSnapshot(totalDamage, (float)currentCombatElapsedSec, deaths, maxDeaths, memberSnapshots);
+        var result = new RawPartyState(
+            IsInQuest: isInQuest,
+            QuestId: questId,
+            StageId: stageId,
+            CombatElapsedSec: (float)currentCombatElapsedSec,
+            IsCombatFrozen: isFrozen,
+            QuestDeaths: deaths,
+            QuestMaxDeaths: maxDeaths,
+            Members: memberStates
+        );
 
         // Keep post-quest snapshot synced with frozen values when quest has just ended
         if (_questEndedFreeze && totalDamage > 0)
-            _postQuestDamageSnapshot = result;
+            _postQuestRawParty = result;
 
         return result;
     }
 
-    private DamageSnapshot BuildEmptyPartyDamageSnapshot(List<IPartyMember> rawMembers, MHWildsGame game)
+    private static RawPartyState BuildEmptyRawPartyState(
+        List<IPartyMember> rawMembers,
+        MHWildsGame game,
+        bool isInQuest,
+        int questId,
+        int stageId)
     {
-        var members = new List<PartyMemberSnapshot>(rawMembers.Count);
+        var members = new List<RawPartyMemberState>(rawMembers.Count);
         for (int i = 0; i < rawMembers.Count; i++)
         {
             IPartyMember m = rawMembers[i];
-            members.Add(new PartyMemberSnapshot(
+            bool isNpc = m.Type == MemberType.Companion;
+            members.Add(new RawPartyMemberState(
                 Name: string.IsNullOrWhiteSpace(m.Name) ? $"Hunter {m.Slot + 1}" : m.Name,
                 Weapon: m.Weapon,
-                WeaponName: _localization.LocalizeWeapon(m.Weapon),
                 Damage: 0,
-                Dps: 0f,
-                Percentage: 0f,
                 Slot: m.Slot,
-                IsMyself: m.IsMyself,
-                IsNpc: m.Type == MemberType.Companion
+                IsNpc: isNpc,
+                IsQuestLeader: m.Slot == 0 && !isNpc,
+                FirstHitOffsetSec: 0f,
+                ActiveCombatSec: 1f
             ));
         }
 
         int deaths = game.Quest?.Deaths ?? 0;
         int maxDeaths = game.Quest?.MaxDeaths ?? 0;
-        return new DamageSnapshot(0, 0f, deaths, maxDeaths, members);
-    }
-
-    private List<PartSnapshot> BuildPartSnapshots(IMonster monster, long nowMs)
-    {
-        MonsterWidgetOptions opts = _config.MonsterOptions;
-        if (!opts.ShowParts || (!opts.ShowSeverableParts && !opts.ShowBreakableParts))
-            return [];
-
-        IReadOnlyList<MHWildsMonsterPart>? fastParts = monster is MHWildsMonster wildsMonster
-            ? wildsMonster.PartsList
-            : null;
-
-        MonsterSlotMemory slotMemory = _monsterSlotMemories.GetOrCreateValue(monster);
-        int count = fastParts?.Count ?? monster.Parts.Count;
-        var severables = new List<PartSnapshot>(4);
-        var breakables = new List<(PartSnapshot snap, int slot)>(Math.Min(count, 16));
-
-        int idx = 0;
-        IEnumerable<IMonsterPart> source = fastParts is not null ? fastParts : monster.Parts;
-        foreach (IMonsterPart part in source)
-        {
-            MHWildsMonsterPart? wildsPart = part as MHWildsMonsterPart;
-            int maxBreaks = wildsPart?.MaxBreaks ?? 1;
-            bool isFullyBroken = wildsPart?.IsFullyBroken ?? false;
-
-            if (part.Type == PartType.Severable && opts.ShowSeverableParts)
-            {
-                float max = part.MaxSever;
-                float current = part.Sever;
-                bool severed = isFullyBroken || (max > 0.5f && current <= 0.1f && (wildsPart?.SeverBreaks ?? part.Count) > 0);
-                if (max > 0.5f && (!severed || !opts.HideBrokenParts))
-                {
-                    float remainingRatio = severed ? 0f : Math.Clamp(current / max, 0f, 1f);
-                    bool passesVisibility = severed || opts.SeverableVisibility switch
-                    {
-                        SeverableVisibilityMode.OnFirstDamage => remainingRatio < 0.999f,
-                        SeverableVisibilityMode.BelowHalf => remainingRatio <= 0.502f,
-                        SeverableVisibilityMode.BelowOneThird => remainingRatio <= BreakableVisibleThreshold,
-                        _ => true // AlwaysShow
-                    };
-
-                    if (passesVisibility)
-                    {
-                        string trackKey = $"P:{monster.Id}:{idx}:{part.Id}";
-                        long lastChanged = TrackActivity(trackKey, current, wildsPart?.SeverBreaks ?? part.Count, nowMs);
-                        if (opts.AutoHideInactiveParts && !severed && (nowMs - lastChanged) > 20_000)
-                        {
-                            idx++;
-                            continue;
-                        }
-
-                        severables.Add(new PartSnapshot(
-                            Id: part.Id,
-                            DisplayName: _localization.LocalizePart(part.Id),
-                            Current: severed ? 0f : Math.Max(0f, current),
-                            Max: max,
-                            Breaks: wildsPart?.SeverBreaks ?? part.Count,
-                            MaxBreaks: maxBreaks,
-                            IsFullyBroken: severed,
-                            Type: PartType.Severable,
-                            LastChangedMs: lastChanged
-                        ));
-                    }
-                }
-            }
-            else if (part.Type == PartType.Breakable && opts.ShowBreakableParts)
-            {
-                float max = part.MaxHealth;
-                float current = part.Health;
-                bool broken = isFullyBroken || (max > 0.5f && current <= 0.1f && part.Count > 0);
-                if (max > 0.5f && (!broken || !opts.HideBrokenParts))
-                {
-                    float remainingRatio = broken ? 0f : Math.Clamp(current / max, 0f, 1f);
-                    bool passesVisibility = broken || opts.BreakableVisibility switch
-                    {
-                        BreakableVisibilityMode.BelowHalf => remainingRatio <= 0.502f,
-                        BreakableVisibilityMode.OnFirstDamage => remainingRatio < 0.999f,
-                        BreakableVisibilityMode.AlwaysShow => true,
-                        _ => remainingRatio <= BreakableVisibleThreshold // BelowOneThird
-                    };
-
-                    if (passesVisibility)
-                    {
-                        string trackKey = $"P:{monster.Id}:{idx}:{part.Id}";
-                        long lastChanged = TrackActivity(trackKey, current, part.Count, nowMs);
-                        if (opts.AutoHideInactiveParts && !broken && (nowMs - lastChanged) > 20_000)
-                        {
-                            idx++;
-                            continue;
-                        }
-
-                        string partSlotKey = $"{idx}:{part.Id}";
-                        if (!slotMemory.PartSlots.TryGetValue(partSlotKey, out int slot))
-                        {
-                            slot = slotMemory.NextPartSlot++;
-                            slotMemory.PartSlots[partSlotKey] = slot;
-                        }
-
-                        breakables.Add((new PartSnapshot(
-                            Id: part.Id,
-                            DisplayName: _localization.LocalizePart(part.Id),
-                            Current: broken ? 0f : Math.Max(0f, current),
-                            Max: max,
-                            Breaks: part.Count,
-                            MaxBreaks: maxBreaks,
-                            IsFullyBroken: broken,
-                            Type: PartType.Breakable,
-                            LastChangedMs: lastChanged
-                        ), slot));
-                    }
-                }
-            }
-
-            idx++;
-        }
-
-        breakables.Sort(static (a, b) => a.slot.CompareTo(b.slot));
-
-        var result = new List<PartSnapshot>(severables.Count + breakables.Count);
-        result.AddRange(severables);
-        for (int i = 0; i < breakables.Count; i++)
-            result.Add(breakables[i].snap);
-
-        int limit = opts.MaxVisibleParts;
-        if (result.Count > limit)
-            result.RemoveRange(limit, result.Count - limit);
-
-        return result;
-    }
-
-    private List<AilmentSnapshot> BuildAilmentSnapshots(IMonster monster, Weapon localWeapon, long nowMs)
-    {
-        if (!_config.MonsterOptions.ShowAilments)
-            return [];
-
-        IReadOnlyList<MHWildsMonsterAilment>? fastAilments = monster is MHWildsMonster wildsMonster
-            ? wildsMonster.AilmentsList
-            : null;
-
-        IEnumerable<IMonsterAilment> source = fastAilments is not null ? fastAilments : monster.Ailments;
-        AilmentVisibilityMode visMode = _config.MonsterOptions.AilmentVisibility;
-        MonsterSlotMemory slotMemory = _monsterSlotMemories.GetOrCreateValue(monster);
-
-        var deduped = new Dictionary<string, AilmentSnapshot>(StringComparer.Ordinal);
-
-        int idx = 0;
-        foreach (IMonsterAilment ailment in source)
-        {
-            if (ailment.Id.StartsWith("unk", StringComparison.OrdinalIgnoreCase)
-                || ailment.Id == "AILMENT_ENRAGE"
-                || ailment.Id == "AILMENT_DUNG"
-                || !_config.MonsterOptions.IsAilmentEnabled(ailment.Id))
-            {
-                idx++;
-                continue;
-            }
-
-            MHWildsMonsterAilment? wildsAilment = ailment as MHWildsMonsterAilment;
-            bool isActive = ailment.Timer > 0.05f || (wildsAilment?.IsActiveFlag ?? false);
-            bool hasBuildup = ailment.MaxBuildUp > 0.1f && ailment.BuildUp > 0.1f;
-            bool hasProcs = ailment.Counter > 0;
-            bool isCoreStatus = AilmentFixedOrder.ContainsKey(ailment.Id);
-            bool hasAnyTouch = isActive || hasBuildup || hasProcs;
-
-            string trackKey = $"A:{monster.Id}:{idx}:{ailment.Id}";
-            float metric = isActive ? ailment.Timer : ailment.BuildUp;
-            long lastChanged = TrackActivity(trackKey, metric, ailment.Counter, nowMs);
-
-            // Pin first-seen order whenever an ailment becomes active/building/counted
-            bool alreadyPinned = slotMemory.AilmentSlots.ContainsKey(ailment.Id);
-            if (hasAnyTouch && !alreadyPinned)
-            {
-                slotMemory.AilmentSlots[ailment.Id] = slotMemory.NextAilmentSlot++;
-                alreadyPinned = true;
-            }
-
-            bool isInstantProcRecent = hasProcs && !isActive && ailment.MaxTimer <= 0.1f && (nowMs - lastChanged) <= 12_000;
-
-            bool shouldInclude = visMode switch
-            {
-                AilmentVisibilityMode.AlwaysShow => alreadyPinned || hasAnyTouch || (isCoreStatus && ailment.MaxBuildUp > 0.1f),
-                AilmentVisibilityMode.OnlyWhileActiveOrBuilding => isActive || hasBuildup,
-                AilmentVisibilityMode.OnlyWhenActive => isActive || isInstantProcRecent,
-                _ => alreadyPinned // StickyOnceTriggered (default)
-            };
-
-            if (shouldInclude && _config.MonsterOptions.AutoHideInactiveAilments && !isActive && (nowMs - lastChanged) > 20_000)
-                shouldInclude = false;
-
-            if (!shouldInclude)
-            {
-                idx++;
-                continue;
-            }
-
-            float lastHitDelta = wildsAilment?.LastHitDelta ?? 0f;
-            float fallbackHitDelta = ComputeFallbackHitDelta(ailment.Id, wildsAilment?.InferredProcDelta ?? 0f, localWeapon);
-
-            var candidate = new AilmentSnapshot(
-                Id: ailment.Id,
-                DisplayName: _localization.LocalizeAilment(ailment.Id),
-                BuildUp: ailment.BuildUp,
-                MaxBuildUp: ailment.MaxBuildUp,
-                Timer: ailment.Timer,
-                MaxTimer: ailment.MaxTimer,
-                Counter: ailment.Counter,
-                IsActive: isActive,
-                LastChangedMs: lastChanged,
-                LastHitDelta: lastHitDelta,
-                FallbackHitDelta: fallbackHitDelta,
-                IsAtResistanceCap: wildsAilment?.IsAtResistanceCap ?? false,
-                LastActiveDuration: wildsAilment?.LastActiveDuration ?? 0f,
-                InitialActiveDuration: wildsAilment?.InitialActiveDuration ?? 0f
-            );
-
-            if (!deduped.TryGetValue(ailment.Id, out AilmentSnapshot? existing))
-            {
-                deduped[ailment.Id] = candidate;
-            }
-            else
-            {
-                // Merge duplicate IDs safely: preserve combined proc counter, cap flag, durations, and best hit delta
-                int mergedCount = Math.Max(existing.Counter, candidate.Counter);
-                float mergedDelta = Math.Max(existing.LastHitDelta, candidate.LastHitDelta);
-                float mergedFallback = Math.Max(existing.FallbackHitDelta, candidate.FallbackHitDelta);
-                bool mergedCap = existing.IsAtResistanceCap || candidate.IsAtResistanceCap;
-                float mergedInitDur = Math.Max(existing.InitialActiveDuration, candidate.InitialActiveDuration);
-                float mergedLastDur = candidate.LastActiveDuration > 0.1f ? candidate.LastActiveDuration : existing.LastActiveDuration;
-                bool preferCandidate = (candidate.IsActive && !existing.IsActive)
-                    || (candidate.IsActive == existing.IsActive && candidate.BuildUp > existing.BuildUp)
-                    || (candidate.IsActive == existing.IsActive && candidate.BuildUp == existing.BuildUp && candidate.MaxBuildUp > existing.MaxBuildUp);
-
-                AilmentSnapshot winner = preferCandidate ? candidate : existing;
-                deduped[ailment.Id] = winner with
-                {
-                    Counter = mergedCount,
-                    LastHitDelta = mergedDelta,
-                    FallbackHitDelta = mergedFallback,
-                    IsAtResistanceCap = mergedCap,
-                    InitialActiveDuration = mergedInitDur,
-                    LastActiveDuration = mergedLastDur
-                };
-            }
-
-            idx++;
-        }
-
-        var result = new List<AilmentSnapshot>(deduped.Values);
-        // Preserve sticky first-seen slot order so pills NEVER shift when new statuses appear!
-        result.Sort((a, b) =>
-        {
-            bool aPinned = slotMemory.AilmentSlots.TryGetValue(a.Id, out int slotA);
-            bool bPinned = slotMemory.AilmentSlots.TryGetValue(b.Id, out int slotB);
-            if (aPinned && bPinned)
-                return slotA.CompareTo(slotB);
-            if (aPinned != bPinned)
-                return aPinned ? -1 : 1;
-
-            int pa = AilmentFixedOrder.GetValueOrDefault(a.Id, 100);
-            int pb = AilmentFixedOrder.GetValueOrDefault(b.Id, 100);
-            int cmp = pa.CompareTo(pb);
-            return cmp != 0 ? cmp : string.CompareOrdinal(a.Id, b.Id);
-        });
-
-        int limit = Math.Max(14, _config.MonsterOptions.MaxVisibleAilments);
-        if (result.Count > limit)
-            result.RemoveRange(limit, result.Count - limit);
-
-        return result;
-    }
-
-    /// <summary>
-    /// Baseline single-hit buildup estimate used ONLY after a 1-hit proc (e.g. Parry 1 -> 201)
-    /// before an intermediate partial hit calibrates LastHitDelta from real memory reads.
-    /// </summary>
-    private static float ComputeFallbackHitDelta(string ailmentId, float inferredProcDelta, Weapon localWeapon)
-    {
-        if (ailmentId == "AILMENT_OFFSET")
-        {
-            return localWeapon switch
-            {
-                Weapon.Hammer or Weapon.HuntingHorn => 150f,
-                Weapon.SwitchAxe or Weapon.HeavyBowgun => 50f,
-                Weapon.Greatsword or Weapon.InsectGlaive => 100f,
-                _ => inferredProcDelta > 10f ? inferredProcDelta : 100f
-            };
-        }
-
-        if (ailmentId is "AILMENT_POWERCLASH" or "AILMENT_MOUNT")
-            return inferredProcDelta > 5f ? inferredProcDelta : 50f;
-
-        return 0f;
-    }
-
-    private long TrackActivity(string key, float value, int count, long nowMs)
-    {
-        if (_activityTracker.TryGetValue(key, out var prev))
-        {
-            if (Math.Abs(prev.val - value) > 0.1f || prev.count != count)
-            {
-                _activityTracker[key] = (value, count, nowMs);
-                return nowMs;
-            }
-
-            return prev.lastMs;
-        }
-
-        _activityTracker[key] = (value, count, nowMs);
-        return nowMs;
+        return new RawPartyState(
+            IsInQuest: isInQuest,
+            QuestId: questId,
+            StageId: stageId,
+            CombatElapsedSec: 0f,
+            IsCombatFrozen: false,
+            QuestDeaths: deaths,
+            QuestMaxDeaths: maxDeaths,
+            Members: members
+        );
     }
 
     private void PublishState(BackendConnectionState state, string detail)
@@ -1411,6 +1225,7 @@ public sealed class WildsBackendHost : IDisposable
         hc.Add(s.Damage.TotalDamage);
         hc.Add((int)s.Damage.ElapsedSeconds);
         hc.Add(s.Damage.QuestDeaths);
+        hc.Add(s.Damage.QuestMaxDeaths);
 
         for (int i = 0; i < s.Damage.Members.Count; i++)
         {
@@ -1418,6 +1233,8 @@ public sealed class WildsBackendHost : IDisposable
             hc.Add(m.Name);
             hc.Add(m.Damage);
             hc.Add(m.Weapon);
+            hc.Add(m.IsMyself);
+            hc.Add(m.IsNpc);
             hc.Add((int)(m.Dps * 10f));
         }
 
@@ -1428,6 +1245,7 @@ public sealed class WildsBackendHost : IDisposable
             hc.Add(mon.Name);
             hc.Add((int)(mon.Health * 10f));
             hc.Add((int)(mon.MaxHealth * 10f));
+            hc.Add((int)(mon.CaptureThreshold * 100f));
             hc.Add(mon.IsEnraged);
             hc.Add((int)mon.EnrageTimer);
             hc.Add(mon.IsTargeted);
@@ -1509,7 +1327,11 @@ public sealed class WildsBackendHost : IDisposable
         _awaitingNewOpenWorldFight = false;
         _frozenRawTotalDamage = 0;
         _lastRawTotalDamage = 0;
-        _postQuestDamageSnapshot = null;
+        _postQuestRawParty = null;
+        _latestRawSnapshot = RawHuntSnapshot.Empty;
+        _latestLocalContext = null;
+        _lastLoggedAutoRoomKey = null;
+        _projector.ClearTransientState();
     }
 
     private static void RegisterXmlMappers()

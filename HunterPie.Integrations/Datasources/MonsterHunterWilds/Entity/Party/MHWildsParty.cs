@@ -24,7 +24,7 @@ public class MHWildsParty : CommonParty, IUpdatable<UpdateParty>, IUpdatable<Upd
         get
         {
             lock (_members)
-                return _members.Values;
+                return _members.Values.ToArray();
         }
     }
 

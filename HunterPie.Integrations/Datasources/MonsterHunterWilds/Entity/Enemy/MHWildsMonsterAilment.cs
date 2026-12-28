@@ -16,6 +16,9 @@ public sealed class MHWildsMonsterAilment(AilmentDefinition definition) : Common
     private float _maxBuildUpAtProcStart;
     private float _lastBuildUp;
     private float _lastMaxBuildUp;
+    private readonly float[] _recentHitDeltas = new float[4];
+    private int _recentHitDeltaCount;
+    private int _recentHitDeltaWriteIndex;
     private long _lastUpdateMs;
     private long _lastCounterIncrementMs = long.MinValue / 2;
 
@@ -144,16 +147,23 @@ public sealed class MHWildsMonsterAilment(AilmentDefinition definition) : Common
         if (_hasInitializedBuildUp)
         {
             // Track positive hit buildup increment (ignore decay < 0, resets to 0, and clamped final-hit remainders).
+            // Uses a conservative 4-sample lower-median window so multi-hit ticks or strong spikes never inflate LastHitDelta.
             // Threshold >= 0.25f handles both standard scales (50-200) and small numeric scales (1-5).
             float delta = data.Current - _lastBuildUp;
             bool isCappedAtMax = data.Max > 0.1f && data.Current >= data.Max - 0.1f;
             if (delta >= 0.25f && data.Max > 0.1f && data.Current <= data.Max + 0.5f)
             {
-                if (!isCappedAtMax || LastHitDelta <= 0.1f || delta > LastHitDelta)
+                if (!isCappedAtMax || _recentHitDeltaCount == 0 || delta > LastHitDelta)
                 {
-                    LastHitDelta = LastHitDelta <= 0.1f
-                        ? delta
-                        : (LastHitDelta * 0.4f) + (delta * 0.6f);
+                    _recentHitDeltas[_recentHitDeltaWriteIndex] = delta;
+                    _recentHitDeltaWriteIndex = (_recentHitDeltaWriteIndex + 1) % _recentHitDeltas.Length;
+                    if (_recentHitDeltaCount < _recentHitDeltas.Length)
+                        _recentHitDeltaCount++;
+
+                    Span<float> sorted = stackalloc float[_recentHitDeltaCount];
+                    _recentHitDeltas.AsSpan(0, _recentHitDeltaCount).CopyTo(sorted);
+                    sorted.Sort();
+                    LastHitDelta = sorted[(_recentHitDeltaCount - 1) / 2];
                 }
             }
 
