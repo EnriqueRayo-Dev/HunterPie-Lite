@@ -56,7 +56,7 @@
         <Ailment Id="26"
                  String="unk26" />
         <Ailment Id="27"
-                 String="unk27" />
+                 String="AILMENT_POWERCLASH" />
         <Ailment Id="28"
                  String="AILMENT_POWERCLASH" />
         <Ailment Id="29"

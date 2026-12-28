@@ -33,6 +33,9 @@ public class MHWildsCryptoService(IMemoryAsync memory) : IDisposable
 
     private async Task<CryptographyVectors> GetCryptographyVectors()
     {
+        if (_vectors is { } cached)
+            return cached;
+
         try
         {
             await _semaphore.WaitAsync();

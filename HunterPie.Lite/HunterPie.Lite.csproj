@@ -1,0 +1,64 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>14.0</LangVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\HunterPie\Resources\Icon.ico</ApplicationIcon>
+    <AssemblyName>HunterPie.Lite</AssemblyName>
+    <RootNamespace>HunterPie.Lite</RootNamespace>
+    <Version>1.5.0</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <Description>Ultra-lightweight, read-only DirectComposition + Direct2D overlay for Monster Hunter Wilds powered by HunterPie's backend.</Description>
+    <PublishSingleFile>false</PublishSingleFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\HunterPie.Core\HunterPie.Core.csproj" />
+    <ProjectReference Include="..\HunterPie.DI\HunterPie.DI.csproj" />
+    <ProjectReference Include="..\HunterPie.Integrations\HunterPie.Integrations.csproj" />
+    <ProjectReference Include="..\HunterPie.Platforms\HunterPie.Platforms.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Vortice.Direct2D1" Version="3.9.0" />
+    <PackageReference Include="Vortice.Direct3D11" Version="3.9.0" />
+    <PackageReference Include="Vortice.DirectComposition" Version="3.9.0" />
+    <PackageReference Include="Vortice.DXGI" Version="3.9.0" />
+  </ItemGroup>
+
+  <!-- Copy Monster Hunter Wilds address maps, data definitions, localization XMLs, and tray icon -->
+  <ItemGroup>
+    <Content Include="..\HunterPie\Address\MonsterHunterWilds.*.map" Link="Address\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\HunterPie\Game\Wilds\Data\*.xml" Link="Game\Wilds\Data\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\Localization\localization\*.xml" Link="Languages\%(Filename)%(Extension)">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\HunterPie\Resources\Icon.ico" Link="Icon.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\LiteIcons.xml">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\MonsterIcons.bgra.gz">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\pigeon_frames.bgra.gz">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\pigeon_coo.wav">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+</Project>

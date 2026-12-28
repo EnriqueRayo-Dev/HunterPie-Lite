@@ -462,16 +462,21 @@ public sealed class MHWildsPlayer(
 
     private async Task<float> GetDamageByPlayerAsync(nint address, int index)
     {
-        bool isLocalPlayer = address == _address;
-
-        float syncedDamage = isLocalPlayer switch
+        // Only read QuestManager synced damage while a quest is actually active.
+        // In Open World / Free Roam, QuestManager retains stale damage from the previous finished quest!
+        if (_monsterTargetKeyManager.HasQuestTargets())
         {
-            true => await GetQuestSyncedLocalPlayerDamage(),
-            _ => await GetQuestSyncedRemotePlayerDamage(index)
-        };
+            bool isLocalPlayer = address == _address;
 
-        if (syncedDamage > 0)
-            return syncedDamage;
+            float syncedDamage = isLocalPlayer switch
+            {
+                true => await GetQuestSyncedLocalPlayerDamage(),
+                _ => await GetQuestSyncedRemotePlayerDamage(index)
+            };
+
+            if (syncedDamage > 0)
+                return syncedDamage;
+        }
 
         nint damageHistoryPointer = await Memory.ReadPtrAsync(
             address: address,
@@ -502,16 +507,18 @@ public sealed class MHWildsPlayer(
             address: damageHistory.Elements + offset,
             count: damageHistorySafeSize
         );
-        IAsyncEnumerable<MHWildsTargetDamage> damageEnumerable = damagePointers.AsParallel()
-            .Select(async it => await Memory.ReadAsync<MHWildsTargetDamage>(it))
-            .ToAsyncEnumerable();
 
         float totalDamage = 0;
+        bool hasQuestTargets = _monsterTargetKeyManager.HasQuestTargets();
 
-        await foreach (MHWildsTargetDamage targetDamage in damageEnumerable)
+        for (int i = 0; i < damagePointers.Length; i++)
         {
-            bool hasQuestTargets = _monsterTargetKeyManager.HasQuestTargets();
-            bool isInExpedition = !hasQuestTargets && _monsterTargetKeyManager.IsMonster(targetDamage.TargetKey);
+            nint ptr = damagePointers[i];
+            if (ptr.IsNullPointer())
+                continue;
+
+            MHWildsTargetDamage targetDamage = await Memory.ReadAsync<MHWildsTargetDamage>(ptr);
+            bool isInExpedition = !hasQuestTargets && _monsterTargetKeyManager.IsActiveOpenWorldMonster(targetDamage.TargetKey);
             bool isInQuest = hasQuestTargets && _monsterTargetKeyManager.IsQuestTarget(targetDamage.TargetKey);
 
             if (!isInQuest && !isInExpedition)

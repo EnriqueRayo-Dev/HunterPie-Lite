@@ -1,251 +1,385 @@
 ﻿using HunterPie.Core.Domain.Memory;
-using HunterPie.Core.Observability.Logging;
-using HunterPie.Core.Utils;
 using HunterPie.Platforms.Windows.Api.Kernel;
 using System.Buffers;
-using System.ComponentModel;
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 
 namespace HunterPie.Platforms.Windows.Memory;
 
-internal class WindowsMemory(IntPtr handle) : IMemoryAsync
+/// <summary>
+/// Strictly read-only, low-allocation Windows memory reader with an O(1) direct-mapped 4 KB OS page cache.
+/// Designed for minimal ReadProcessMemory syscalls, zero Task.Run overhead, and anti-ban read-only guarantees.
+/// </summary>
+internal unsafe class WindowsMemory : IMemoryAsync
 {
-    private readonly ILogger _logger = LoggerFactory.Create();
-    private readonly IntPtr _handle = handle;
-    private readonly ArrayPool<byte> _bufferPool = ArrayPool<byte>.Shared;
+    internal const int PageSize = 4096;
+    private const int PageSlotCount = 128; // 512 KB total fixed pool
+    private const int PageSlotMask = PageSlotCount - 1;
+    private const long PageCacheTtlMs = 15;
+    private const ulong MinValidAddress = 0x10000UL;
+    private const int MaxStackAllocBytes = 2048;
 
-    public async Task<string> ReadAsync(IntPtr address, int length, Encoding? encoding = null)
+    private struct PageSlot
     {
-        byte[] buffer = _bufferPool.Rent((int)length);
-
-        await Task.Run(() => Kernel32.ReadProcessMemory(
-                hProcess: _handle,
-                lpBaseAddress: address,
-                lpBuffer: buffer,
-                dwSize: length,
-                lpNumberOfBytesRead: out _
-            )
-        );
-
-        string raw = (encoding ?? Encoding.UTF8).GetString(
-            bytes: buffer,
-            index: 0,
-            count: length
-        );
-
-        _bufferPool.Return(buffer, true);
-        int nullCharIndex = raw.IndexOf('\x00');
-
-        return nullCharIndex < 0
-            ? raw
-            : raw[..nullCharIndex];
+        public nint PageAddress;
+        public uint Generation;
+        public long TimestampMs;
+        public int ValidBytes;
     }
 
-    public async Task<T> ReadAsync<T>(IntPtr address) where T : struct => (await ReadAsync<T>(address, 1))[0];
+    private readonly nint _handle;
+    private readonly ArrayPool<byte> _bufferPool = ArrayPool<byte>.Shared;
+    private readonly byte[] _pagePool = new byte[PageSlotCount * PageSize];
+    private readonly PageSlot[] _pageSlots = new PageSlot[PageSlotCount];
+    private readonly object _pageLock = new();
+    private uint _generation = 1;
+
+    private long _cacheHits;
+    private long _cacheMisses;
+    private long _directReads;
+
+    public long CacheHits => Volatile.Read(ref _cacheHits);
+    public long CacheMisses => Volatile.Read(ref _cacheMisses);
+    public long DirectReads => Volatile.Read(ref _directReads);
+
+    public WindowsMemory(IntPtr handle)
+    {
+        _handle = handle;
+    }
+
+    /// <summary>
+    /// O(1) invalidation called at the start of every scan tick so sibling reads within the same tick
+    /// share cached 4 KB OS pages while consecutive ticks always observe fresh memory.
+    /// </summary>
+    public void InvalidateCache() => Interlocked.Increment(ref _generation);
+
+    public Task<string> ReadAsync(IntPtr address, int length, Encoding? encoding = null)
+    {
+        if (length <= 0 || !IsValidAddress(address))
+            return Task.FromResult(string.Empty);
+
+        Encoding enc = encoding ?? Encoding.UTF8;
+
+        if (length <= MaxStackAllocBytes)
+        {
+            Span<byte> stackBuf = stackalloc byte[length];
+            if (!TryReadBytes(address, stackBuf))
+                return Task.FromResult(string.Empty);
+
+            return Task.FromResult(DecodeNullTerminated(stackBuf, enc));
+        }
+
+        byte[] rented = _bufferPool.Rent(length);
+        try
+        {
+            Span<byte> span = rented.AsSpan(0, length);
+            if (!TryReadBytes(address, span))
+                return Task.FromResult(string.Empty);
+
+            return Task.FromResult(DecodeNullTerminated(span, enc));
+        }
+        finally
+        {
+            _bufferPool.Return(rented, clearArray: false);
+        }
+    }
+
+    public Task<T> ReadAsync<T>(IntPtr address) where T : struct
+    {
+        if (!IsValidAddress(address))
+            return Task.FromResult(default(T));
+
+        if (StructBlitInfo<T>.CanFastBlit)
+        {
+            int size = StructBlitInfo<T>.Size;
+            Span<byte> buffer = size <= MaxStackAllocBytes
+                ? stackalloc byte[size]
+                : new byte[size];
+
+            if (!TryReadBytes(address, buffer))
+                return Task.FromResult(default(T));
+
+            return Task.FromResult(Unsafe.ReadUnaligned<T>(ref MemoryMarshal.GetReference(buffer)));
+        }
+
+        return Task.FromResult(ReadMarshaledSingle<T>(address));
+    }
 
     public Task<T[]> ReadAsync<T>(IntPtr address, int count) where T : struct
     {
-        Type type = typeof(T);
+        if (count <= 0 || !IsValidAddress(address))
+            return Task.FromResult(Array.Empty<T>());
 
-        return type.IsPrimitive
-            ? ReadPrimitiveAsync<T>(address, count)
-            : ReadStructureAsync<T>(address, count);
+        if (StructBlitInfo<T>.CanFastBlit)
+        {
+            var result = new T[count];
+            Span<byte> destBytes = MemoryMarshal.AsBytes(result.AsSpan());
+            if (!TryReadBytes(address, destBytes))
+                return Task.FromResult(result);
+
+            return Task.FromResult(result);
+        }
+
+        return Task.FromResult(ReadMarshaledArray<T>(address, count));
     }
 
-    public async Task<IntPtr> ReadAsync(IntPtr address, int[] offsets)
+    public Task<IntPtr> ReadAsync(IntPtr address, int[] offsets)
     {
+        if (!IsValidAddress(address))
+            return Task.FromResult(IntPtr.Zero);
+
         foreach (int offset in offsets)
         {
-            IntPtr nextAddress = await ReadAsync<IntPtr>(address);
+            IntPtr nextAddress = ReadPointerSync(address);
 
-            if (nextAddress == IntPtr.Zero)
-                return IntPtr.Zero;
+            if (!IsValidAddress(nextAddress))
+                return Task.FromResult(IntPtr.Zero);
 
             address = nextAddress + offset;
         }
 
-        return address;
+        return Task.FromResult(address);
     }
 
-    public async Task<IntPtr> ReadPtrAsync(IntPtr address, int[] offsets)
+    public Task<IntPtr> ReadPtrAsync(IntPtr address, int[] offsets)
     {
+        if (!IsValidAddress(address))
+            return Task.FromResult(IntPtr.Zero);
+
         foreach (int offset in offsets)
         {
             IntPtr newAddress = address + offset;
-            IntPtr nextAddress = await ReadAsync<IntPtr>(newAddress);
+            IntPtr nextAddress = ReadPointerSync(newAddress);
 
-            if (nextAddress == IntPtr.Zero)
-                return IntPtr.Zero;
+            if (!IsValidAddress(nextAddress))
+                return Task.FromResult(IntPtr.Zero);
 
             address = nextAddress;
         }
 
-        return address;
+        return Task.FromResult(address);
     }
 
-    public async Task<T> DerefAsync<T>(IntPtr address, int[] offsets) where T : struct
+    public Task<T> DerefAsync<T>(IntPtr address, int[] offsets) where T : struct
     {
-        IntPtr valuePtr = await ReadAsync(address, offsets);
+        IntPtr valuePtr = ReadAsync(address, offsets).Result;
 
-        if (valuePtr == IntPtr.Zero)
+        if (!IsValidAddress(valuePtr))
+            return Task.FromResult(default(T));
+
+        return ReadAsync<T>(valuePtr);
+    }
+
+    public Task<T> DerefPtrAsync<T>(IntPtr address, int[] offsets) where T : struct
+    {
+        IntPtr valuePtr = ReadPtrAsync(address, offsets).Result;
+
+        if (!IsValidAddress(valuePtr))
+            return Task.FromResult(default(T));
+
+        return ReadAsync<T>(valuePtr);
+    }
+
+    public Task WriteAsync<T>(IntPtr address, T[] data) where T : struct =>
+        throw new NotSupportedException("HunterPie.Lite operates in strict read-only mode. Writing process memory is disabled.");
+
+    public Task InjectAsmAsync(IntPtr address, byte[] asm) =>
+        throw new NotSupportedException("HunterPie.Lite operates in strict read-only mode. Assembly injection is disabled.");
+
+    public Task InjectAsync(string dll) =>
+        throw new NotSupportedException("HunterPie.Lite operates in strict read-only mode. DLL injection is disabled.");
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private IntPtr ReadPointerSync(IntPtr address)
+    {
+        Span<byte> buf = stackalloc byte[sizeof(nint)];
+        if (!TryReadBytes(address, buf))
+            return IntPtr.Zero;
+
+        return Unsafe.ReadUnaligned<IntPtr>(ref MemoryMarshal.GetReference(buf));
+    }
+
+    private T ReadMarshaledSingle<T>(IntPtr address) where T : struct
+    {
+        int size = StructBlitInfo<T>.MarshalSize;
+        if (size <= 0)
             return default;
 
-        return await ReadAsync<T>(valuePtr);
+        if (size <= MaxStackAllocBytes)
+        {
+            Span<byte> stackBuf = stackalloc byte[size];
+            if (!TryReadBytes(address, stackBuf))
+                return default;
+
+            fixed (byte* ptr = stackBuf)
+                return Marshal.PtrToStructure<T>((nint)ptr);
+        }
+
+        byte[] rented = _bufferPool.Rent(size);
+        try
+        {
+            Span<byte> span = rented.AsSpan(0, size);
+            if (!TryReadBytes(address, span))
+                return default;
+
+            fixed (byte* ptr = rented)
+                return Marshal.PtrToStructure<T>((nint)ptr);
+        }
+        finally
+        {
+            _bufferPool.Return(rented, clearArray: false);
+        }
     }
 
-    public async Task<T> DerefPtrAsync<T>(IntPtr address, int[] offsets) where T : struct
+    private T[] ReadMarshaledArray<T>(IntPtr address, int count) where T : struct
     {
-        IntPtr valuePtr = await ReadPtrAsync(address, offsets);
+        int elementSize = StructBlitInfo<T>.MarshalSize;
+        int totalBytes = elementSize * count;
+        if (totalBytes <= 0)
+            return Array.Empty<T>();
 
-        if (valuePtr == IntPtr.Zero)
-            return default;
+        var result = new T[count];
+        byte[] rented = _bufferPool.Rent(totalBytes);
+        try
+        {
+            Span<byte> span = rented.AsSpan(0, totalBytes);
+            if (!TryReadBytes(address, span))
+                return result;
 
-        return await ReadAsync<T>(valuePtr);
+            fixed (byte* basePtr = rented)
+            {
+                for (int i = 0; i < count; i++)
+                    result[i] = Marshal.PtrToStructure<T>((nint)(basePtr + (i * elementSize)));
+            }
+
+            return result;
+        }
+        finally
+        {
+            _bufferPool.Return(rented, clearArray: false);
+        }
     }
 
-    public async Task WriteAsync<T>(IntPtr address, T[] data) where T : struct
+    protected virtual bool ReadRaw(IntPtr address, Span<byte> destination, out int bytesRead)
     {
-        byte[] buffer = MarshalHelper.StructureToBuffer(data);
+        if (_handle == IntPtr.Zero || destination.IsEmpty)
+        {
+            bytesRead = 0;
+            return false;
+        }
 
-        bool isSuccess = await Task.Run(() =>
-            Kernel32.WriteProcessMemory(
+        fixed (byte* destPtr = destination)
+        {
+            bool ok = Kernel32.ReadProcessMemory(
                 hProcess: _handle,
                 lpBaseAddress: address,
-                lpBuffer: buffer,
-                nSize: buffer.Length,
-                lpNumberOfBytesWritten: out _
-            )
-        );
+                lpBuffer: destPtr,
+                dwSize: (nuint)destination.Length,
+                lpNumberOfBytesRead: out nuint read
+            );
 
-        if (!isSuccess)
-            throw new Win32Exception($"Failed to write to memory address '{address:P}'");
+            bytesRead = (int)read;
+            return ok && bytesRead > 0;
+        }
     }
 
-    public async Task InjectAsmAsync(IntPtr address, byte[] asm)
+    private bool TryReadBytes(IntPtr address, Span<byte> destination)
     {
-        bool hasChangedProtection = await Task.Run(() =>
-            Kernel32.VirtualProtectEx(
-                hProcess: _handle,
-                lpAddress: address,
-                dwSize: (UIntPtr)asm.Length,
-                flNewProtect: 0x40,
-                lpflOldProtect: out uint oldProtect
-            )
-        );
+        if (destination.IsEmpty)
+            return true;
 
-        if (!hasChangedProtection)
-            throw new Win32Exception($"Failed to change memory protection for {asm.Length} bytes at '{address:P}'");
+        if (!IsValidAddress(address))
+            return false;
 
-        await WriteAsync(address, asm);
+        ulong addrVal = (ulong)address;
+        nint pageAddr = (nint)(addrVal & ~0xFFFUL);
+        int offsetInPage = (int)(addrVal & 0xFFFUL);
 
-        bool hasRestoredProtection = await Task.Run(() =>
-            Kernel32.VirtualProtectEx(
-                hProcess: _handle,
-                lpAddress: address,
-                dwSize: (UIntPtr)asm.Length,
-                flNewProtect: 0x40,
-                lpflOldProtect: out uint oldProtect
-            )
-        );
+        if (offsetInPage + destination.Length <= PageSize)
+        {
+            int slotIndex = (int)(((ulong)pageAddr >> 12) & PageSlotMask);
+            int poolOffset = slotIndex * PageSize;
+            uint currentGen = Volatile.Read(ref _generation);
+            long nowMs = Environment.TickCount64;
 
-        if (!hasRestoredProtection)
-            throw new Win32Exception($"Failed to restore memory protection for {asm.Length} bytes at '{address:P}'");
+            lock (_pageLock)
+            {
+                ref PageSlot slot = ref _pageSlots[slotIndex];
+                if (slot.PageAddress == pageAddr
+                    && slot.Generation == currentGen
+                    && (nowMs - slot.TimestampMs) <= PageCacheTtlMs
+                    && offsetInPage + destination.Length <= slot.ValidBytes)
+                {
+                    _pagePool.AsSpan(poolOffset + offsetInPage, destination.Length).CopyTo(destination);
+                    Interlocked.Increment(ref _cacheHits);
+                    return true;
+                }
+
+                Span<byte> pageSlice = _pagePool.AsSpan(poolOffset, PageSize);
+                if (ReadRaw(pageAddr, pageSlice, out int pageBytesRead) && pageBytesRead >= offsetInPage + destination.Length)
+                {
+                    slot.PageAddress = pageAddr;
+                    slot.Generation = currentGen;
+                    slot.TimestampMs = nowMs;
+                    slot.ValidBytes = pageBytesRead;
+                    pageSlice.Slice(offsetInPage, destination.Length).CopyTo(destination);
+                    Interlocked.Increment(ref _cacheMisses);
+                    return true;
+                }
+            }
+        }
+
+        Interlocked.Increment(ref _directReads);
+        return ReadRaw(address, destination, out int directBytesRead) && directBytesRead >= destination.Length;
     }
 
-    public async Task InjectAsync(string dll)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsValidAddress(IntPtr address) => (ulong)address >= MinValidAddress;
+
+    private static string DecodeNullTerminated(ReadOnlySpan<byte> bytes, Encoding encoding)
     {
-        byte[] dllPath = Encoding.Unicode.GetBytes(dll);
-
-        IntPtr dllNameAddress = await Task.Run(() =>
-            Kernel32.VirtualAllocEx(
-                hProcess: _handle,
-                lpAddress: IntPtr.Zero,
-                dwSize: (uint)dllPath.Length + 1,
-                flAllocationType: Kernel32.AllocationType.Commit,
-                flProtect: Kernel32.MemoryProtection.ExecuteReadWrite
-            )
-        );
-
-        if (dllNameAddress == IntPtr.Zero)
-            throw new Win32Exception("Failed to write dll path");
-
-        await WriteAsync(dllNameAddress, dllPath);
-
-        _logger.Debug($"Wrote DLL name at {dllNameAddress:P}");
-
-        IntPtr kernel32Address = await Task.Run(() => Kernel32.GetModuleHandle("kernel32"));
-
-        if (kernel32Address == IntPtr.Zero)
-            throw new Win32Exception("Failed to find kernel32 address");
-
-        _logger.Debug($"Found kernel32 address at {kernel32Address:P}");
-
-        IntPtr loadLibraryW = await Task.Run(() => Kernel32.GetProcAddress(kernel32Address, "LoadLibraryW"));
-
-        if (loadLibraryW == IntPtr.Zero)
-            throw new Win32Exception("Failed to find LoadLibraryW address");
-
-        _logger.Debug($"kernel32::LoadLibraryW -> {loadLibraryW:P}");
-
-        IntPtr threadAddress = await Task.Run(() => Kernel32.CreateRemoteThread(
-                hProcess: _handle,
-                lpThreadAttributes: IntPtr.Zero,
-                dwStackSize: 0,
-                lpStartAddress: loadLibraryW,
-                lpParameter: dllNameAddress,
-                dwCreateFlags: 0,
-                lpThreadId: IntPtr.Zero
-            )
-        );
-
-        if (threadAddress == IntPtr.Zero)
-            throw new Win32Exception("Failed to create remote thread");
-
-        _logger.Debug($"Thread {threadAddress:P}");
+        string raw = encoding.GetString(bytes);
+        int nullCharIndex = raw.IndexOf('\0');
+        return nullCharIndex < 0 ? raw : raw[..nullCharIndex];
     }
 
-    private async Task<T[]> ReadStructureAsync<T>(IntPtr address, int count) where T : struct
+    private static class StructBlitInfo<T> where T : struct
     {
-        if (count <= 0)
-            return [];
+        public static readonly int Size = Unsafe.SizeOf<T>();
+        public static readonly int MarshalSize = Marshal.SizeOf<T>();
+        public static readonly bool CanFastBlit = ComputeCanFastBlit(typeof(T)) && Size == MarshalSize;
 
-        int lpByteCount = Marshal.SizeOf<T>() * count;
-        IntPtr bufferAddress = Marshal.AllocHGlobal(lpByteCount);
+        private static bool ComputeCanFastBlit(Type type)
+        {
+            if (type.IsEnum)
+                return ComputeCanFastBlit(Enum.GetUnderlyingType(type));
 
-        await Task.Run(() => Kernel32.ReadProcessMemory(
-                hProcess: _handle,
-                lpBaseAddress: address,
-                lpBuffer: bufferAddress,
-                dwSize: lpByteCount,
-                lpNumberOfBytesRead: out _
-            )
-        );
+            if (type.IsPrimitive)
+                return type != typeof(bool) && type != typeof(char);
 
-        T[] structures = MarshalHelper.BufferToStructures<T>(bufferAddress, count);
+            if (!type.IsValueType || type.IsAutoLayout || RuntimeHelpers.IsReferenceOrContainsReferences<T>())
+                return false;
 
-        Marshal.FreeHGlobal(bufferAddress);
+            foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                if (field.GetCustomAttribute<MarshalAsAttribute>() is not null)
+                    return false;
 
-        return structures;
-    }
+                Type fieldType = field.FieldType;
+                if (fieldType.IsEnum)
+                    fieldType = Enum.GetUnderlyingType(fieldType);
 
-    private async Task<T[]> ReadPrimitiveAsync<T>(IntPtr address, int count) where T : struct
-    {
-        if (count <= 0)
-            return [];
+                if (fieldType == typeof(bool) || fieldType == typeof(char))
+                    return false;
 
-        int lpByteCount = Marshal.SizeOf<T>() * count;
-        var buffer = new T[count];
+                if (!fieldType.IsPrimitive && !ComputeCanFastBlit(fieldType))
+                    return false;
+            }
 
-        await Task.Run(() => Kernel32.ReadProcessMemory(
-                hProcess: _handle,
-                lpBaseAddress: address,
-                lpBuffer: buffer,
-                dwSize: lpByteCount,
-                lpNumberOfBytesRead: out int outBytes
-            )
-        );
-
-        return buffer;
+            return true;
+        }
     }
 }

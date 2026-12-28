@@ -23,7 +23,11 @@ public static class LoggerFactory
 
             foreach (LogMessage message in Messages)
             {
-                if (ClientConfig.Config.Development.ClientLogLevel > message.Level)
+                var minLevel = ClientConfig.IsInitialized
+                    ? ClientConfig.Config.Development.ClientLogLevel.Value
+                    : HunterPie.Core.Client.Configuration.Enums.LogLevel.Info;
+
+                if (minLevel > message.Level)
                     continue;
 
                 Action<string> dispatcher = LoggingUtils.ResolveLoggingFunction(message.Type, writer);

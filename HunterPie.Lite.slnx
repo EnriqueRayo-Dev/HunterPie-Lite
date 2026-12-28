@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="HunterPie.Core/HunterPie.Core.csproj" />
+  <Project Path="HunterPie.DI/HunterPie.DI.csproj" />
+  <Project Path="HunterPie.Integrations/HunterPie.Integrations.csproj" />
+  <Project Path="HunterPie.Lite.Tests/HunterPie.Lite.Tests.csproj" />
+  <Project Path="HunterPie.Lite/HunterPie.Lite.csproj" />
+  <Project Path="HunterPie.Platforms/HunterPie.Platforms.csproj" />
+</Solution>

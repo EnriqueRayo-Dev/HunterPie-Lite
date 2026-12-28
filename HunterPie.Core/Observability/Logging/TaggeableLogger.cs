@@ -52,10 +52,11 @@ internal class TaggeableLogger(
                 Message = message
             });
 
-            if (!ClientConfig.IsInitialized)
-                return;
+            LogLevel minLevel = ClientConfig.IsInitialized
+                ? ClientConfig.Config.Development.ClientLogLevel.Value
+                : LogLevel.Info;
 
-            if (ClientConfig.Config.Development.ClientLogLevel > level)
+            if (minLevel > level)
                 return;
 
             IEnumerable<Action<string>> loggers = _loggers.Select(it => LoggingUtils.ResolveLoggingFunction(type, it));

@@ -149,6 +149,11 @@ public abstract class Scannable : IDisposable
         return true;
     }
 
+    internal void FilterScanners(Func<string, bool> shouldKeep)
+    {
+        _scanners.RemoveAll(scanner => !shouldKeep(scanner.Method.Name));
+    }
+
     public virtual void Dispose()
     {
         ScanService.Remove(this);

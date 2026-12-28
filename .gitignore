@@ -29,3 +29,8 @@ Icons
 
 Installer/*.ttf
 Installer/installer
+
+# HunterPie.Lite build artifacts
+dist/
+lite-config.json
+HunterPie.Lite.log

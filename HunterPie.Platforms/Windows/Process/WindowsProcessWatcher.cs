@@ -48,9 +48,12 @@ internal class WindowsProcessWatcher(IProcessAttachStrategy[] strategies) : ICon
 
     public event EventHandler<ProcessEventArgs>? ProcessStart;
     public event EventHandler<EventArgs>? ProcessExit;
+    public event EventHandler<Exception>? AttachFailed;
 
     public void Start()
     {
+        _timer?.Dispose();
+        _failedProcesses.Clear();
         foreach (IProcessAttachStrategy strategy in _strategies)
         {
             _logger.Info($"Waiting for process '{strategy.Name}' to start...");
@@ -61,7 +64,7 @@ internal class WindowsProcessWatcher(IProcessAttachStrategy[] strategies) : ICon
             callback: Watch,
             state: null,
             dueTime: TimeSpan.Zero,
-            period: TimeSpan.FromMilliseconds(150)
+            period: TimeSpan.FromMilliseconds(500)
         );
     }
 
@@ -74,7 +77,9 @@ internal class WindowsProcessWatcher(IProcessAttachStrategy[] strategies) : ICon
         {
             if (CurrentProcess?.SystemProcess is { HasExited: true })
             {
+                WindowsGameProcess exited = CurrentProcess;
                 CurrentProcess = null;
+                exited.Dispose();
                 return;
             }
 
@@ -125,18 +130,21 @@ internal class WindowsProcessWatcher(IProcessAttachStrategy[] strategies) : ICon
             CurrentProcess = AttachToGame(strategy, process);
             return;
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException err)
         {
             _logger.Error("Failed to open game process. Run HunterPie as Administrator!");
+            this.Dispatch(AttachFailed, err);
         }
         catch (UnsupportedGamePatchException err)
         {
             _logger.Error($"Current version ({err.Version}) of {err.Game} is not supported.\n" +
                 $"This usually happens due to a new patch of the game that hasn't been mapped yet, please wait patiently until the developer has time to look into it.");
+            this.Dispatch(AttachFailed, err);
         }
         catch (Exception err)
         {
             _logger.Error($"Error details: {err}");
+            this.Dispatch(AttachFailed, err);
         }
 
         _failedProcesses.Add(strategy.Name);
@@ -151,7 +159,7 @@ internal class WindowsProcessWatcher(IProcessAttachStrategy[] strategies) : ICon
             throw new InvalidOperationException("Process main module is null");
 
         IntPtr handle = Kernel32.OpenProcess(
-            dwDesiredAccess: Kernel32.PROCESS_ALL_ACCESS,
+            dwDesiredAccess: Kernel32.PROCESS_READ_ONLY_ACCESS,
             bInheritHandle: false,
             dwProcessId: process.Id
         );

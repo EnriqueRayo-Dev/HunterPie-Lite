@@ -38,8 +38,19 @@ public sealed class MHWildsMonster : CommonMonster
     private readonly nint _address;
     private readonly MHWildsMonsterAilment _enrage = new(MonsterAilmentRepository.Enrage);
 
-    private readonly List<MHWildsMonsterAilment> _ailments = new(45);
+    private readonly List<MHWildsMonsterAilment> _ailments = new(64);
+    private readonly Dictionary<int, MHWildsMonsterAilment> _ailmentsByRawId = new(64);
+    private readonly HashSet<int> _unknownActiveProbeIds = new();
+    private readonly Dictionary<int, (int active, float cur, float max)> _mechProbeLast = new();
     private readonly List<MHWildsMonsterPart> _parts = new();
+    private readonly List<MHWildsPartHealth> _partHealthScratch = new(32);
+    private readonly List<MHWildsPartBreak> _partBreakScratch = new(32);
+
+    internal IReadOnlyList<MHWildsMonsterPart> PartsList => _parts;
+    internal IReadOnlyList<MHWildsMonsterAilment> AilmentsList => _ailments;
+    internal int TargetKey => _targetKey;
+    internal bool IsQuestTarget => _targetKeyManager.IsQuestTarget(_targetKey);
+    internal bool IsDeadOrCaptured => _isDeadOrCaptured;
 
     public override string Name { get; }
 
@@ -201,7 +212,8 @@ public sealed class MHWildsMonster : CommonMonster
             offsets: AddressMap.GetOffsets("Monster::TargetKey")
         );
 
-        _targetKeyManager.AddMonster(_targetKey);
+        if (_targetKey != 0 && !_isDeadOrCaptured)
+            _targetKeyManager.AddMonster(_targetKey);
     }
 
     [ScannableMethod]
@@ -372,36 +384,95 @@ public sealed class MHWildsMonster : CommonMonster
             offsets: AddressMap.GetOffsets("Monster::Ailments")
         );
 
-        IAsyncEnumerable<MHWildsAilment> ailments = Memory.ReadArrayOfPtrsSafeAsync<MHWildsAilment>(ailmentsArray, 30);
+        nint[] pointers = await Memory.ReadArraySafeAsync<nint>(ailmentsArray, 64);
 
-        int index = 0;
-        await foreach (MHWildsAilment ailment in ailments)
+        for (int i = 0; i < pointers.Length; i++)
         {
-            bool isNewAilment = index >= _ailments.Count;
+            nint ptr = pointers[i];
+            if (ptr.IsNullPointer())
+                continue;
+
+            MHWildsAilment ailment = await Memory.ReadAsync<MHWildsAilment>(ptr);
+            bool isNewAilment = !_ailmentsByRawId.TryGetValue(ailment.Id, out MHWildsMonsterAilment? ailmentEntity);
 
             if (isNewAilment)
             {
                 AilmentDefinition? definition = MonsterAilmentRepository.FindBy(GameType.Wilds, ailment.Id);
 
                 if (definition is null)
+                {
+                    // Lightweight read-only probe for unmapped IDs (e.g., Traps > ID 45) when they become active or build up
+                    MHWildsBuildUp rawBu = await ailment.BuildUpPointer.Deref(Memory);
+                    bool rawTriggered = ailment.IsActive == 1
+                        || ailment.Timer.Current > 0.05f
+                        || rawBu.Current > 0.5f;
+                    if (rawTriggered && _unknownActiveProbeIds.Add(ailment.Id))
+                    {
+                        _logger.Info($"[AilmentProbe] Monster={Name} RawId={ailment.Id} (unlisted) Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={rawBu.Current:0.0}/{rawBu.Max:0.0}");
+                    }
+                    else if (!rawTriggered)
+                    {
+                        _unknownActiveProbeIds.Remove(ailment.Id);
+                    }
                     continue;
+                }
 
-                _ailments.Add(new MHWildsMonsterAilment(definition.Value));
+                ailmentEntity = new MHWildsMonsterAilment(definition.Value);
+                _ailmentsByRawId[ailment.Id] = ailmentEntity;
+                _ailments.Add(ailmentEntity);
             }
-
-            MHWildsMonsterAilment ailmentEntity = _ailments[index];
 
             MHWildsBuildUp buildUp = await ailment.BuildUpPointer.Deref(Memory);
 
-            ailmentEntity.Update(ailment);
+            ailmentEntity!.Update(ailment);
             ailmentEntity.Update(buildUp);
+
+            // Lightweight read-only probe for unknown slots (e.g. Shock/Pitfall/Vine Traps) only on activation/buildup transitions
+            if (ailmentEntity.Id.StartsWith("unk", StringComparison.OrdinalIgnoreCase))
+            {
+                bool unkTriggered = ailment.IsActive == 1
+                    || ailment.Timer.Current > 0.05f
+                    || buildUp.Current > 0.5f;
+                if (unkTriggered && _unknownActiveProbeIds.Add(ailment.Id))
+                {
+                    _logger.Info($"[AilmentProbe] Monster={Name} RawId={ailment.Id} Name={ailmentEntity.Id} Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={buildUp.Current:0.0}/{buildUp.Max:0.0}");
+                }
+                else if (!unkTriggered)
+                {
+                    _unknownActiveProbeIds.Remove(ailment.Id);
+                }
+            }
+            else if (ailment.Id is 25 or 27 or 28) // AILMENT_OFFSET (Parry) & AILMENT_POWERCLASH (27/28)
+            {
+                if (_mechProbeLast.TryGetValue(ailment.Id, out var prev))
+                {
+                    bool significantChange = prev.active != ailment.IsActive
+                        || Math.Abs(buildUp.Max - prev.max) > 0.1f
+                        || buildUp.Current > prev.cur + 0.25f
+                        || (prev.cur >= 1f && buildUp.Current <= 0.1f);
+
+                    if (significantChange)
+                    {
+                        _logger.Info($"[MechProbe] Monster={Name} Id={ailmentEntity.Id}({ailment.Id}) Active={ailment.IsActive} Timer={ailment.Timer.Current:0.0}/{ailment.Timer.Max:0.0} BuildUp={buildUp.Current:0.0}/{buildUp.Max:0.0} Count={ailmentEntity.Counter} Delta={ailmentEntity.LastHitDelta:0.0}");
+                        _mechProbeLast[ailment.Id] = (ailment.IsActive, buildUp.Current, buildUp.Max);
+                    }
+                    else if (buildUp.Current < prev.cur)
+                    {
+                        // Track slow decay silently without logging spam
+                        _mechProbeLast[ailment.Id] = (ailment.IsActive, buildUp.Current, buildUp.Max);
+                    }
+                }
+                else
+                {
+                    _mechProbeLast[ailment.Id] = (ailment.IsActive, buildUp.Current, buildUp.Max);
+                }
+            }
 
             if (isNewAilment)
                 this.Dispatch(
                     toDispatch: _onNewAilmentFound,
                     data: ailmentEntity
                 );
-            index++;
         }
     }
 
@@ -412,33 +483,43 @@ public sealed class MHWildsMonster : CommonMonster
             address: _address,
             offsets: AddressMap.GetOffsets("Monster::Parts")
         );
-        List<MHWildsPartHealth> parts = Memory.ReadArrayOfPtrsAsync<MHWildsPartHealth>(partsData.PartsPointer)
-            .Collect();
-        List<MHWildsPartBreak> breaks = Memory.ReadArrayOfPtrsSafeAsync<MHWildsPartBreak>(
+
+        _partHealthScratch.Clear();
+        _partBreakScratch.Clear();
+
+        nint[] partPointers = await Memory.ReadArraySafeAsync<nint>(partsData.PartsPointer, 64);
+        for (int i = 0; i < partPointers.Length; i++)
+            _partHealthScratch.Add(await Memory.ReadAsync<MHWildsPartHealth>(partPointers[i]));
+
+        nint[] breakPointers = await Memory.ReadArraySafeAsync<nint>(
             address: partsData.BreakablePartsAssociationPointer,
-            count: parts.Count
-        ).Collect();
+            count: _partHealthScratch.Count
+        );
+        for (int i = 0; i < breakPointers.Length; i++)
+            _partBreakScratch.Add(await Memory.ReadAsync<MHWildsPartBreak>(breakPointers[i]));
 
         if (!partsData.SeverablePartsPointer.IsNullPointer() && !partsData.SeverablePartsAssociationPointer.IsNullPointer())
         {
-            List<MHWildsPartHealth> removableParts = Memory.ReadArrayOfPtrsAsync<MHWildsPartHealth>(partsData.SeverablePartsPointer)
-                .Collect();
+            nint[] removablePartPtrs = await Memory.ReadArraySafeAsync<nint>(partsData.SeverablePartsPointer, 32);
+            for (int i = 0; i < removablePartPtrs.Length; i++)
+                _partHealthScratch.Add(await Memory.ReadAsync<MHWildsPartHealth>(removablePartPtrs[i]));
 
-            List<MHWildsPartBreak> removableBreaks = Memory.ReadArrayOfPtrsSafeAsync<MHWildsPartBreak>(
+            nint[] removableBreakPtrs = await Memory.ReadArraySafeAsync<nint>(
                 address: partsData.SeverablePartsAssociationPointer,
-                count: removableParts.Count
-            ).Collect();
-
-            parts.AddRange(removableParts);
-            breaks.AddRange(removableBreaks);
+                count: removablePartPtrs.Length
+            );
+            for (int i = 0; i < removableBreakPtrs.Length; i++)
+                _partBreakScratch.Add(await Memory.ReadAsync<MHWildsPartBreak>(removableBreakPtrs[i]));
         }
 
-        if (breaks.Count != parts.Count)
+        if (_partBreakScratch.Count != _partHealthScratch.Count)
             return;
 
-        int index = 0;
-        foreach ((MHWildsPartHealth part, MHWildsPartBreak partBreak) in parts.Zip(breaks))
+        for (int index = 0; index < _partHealthScratch.Count; index++)
         {
+            MHWildsPartHealth part = _partHealthScratch[index];
+            MHWildsPartBreak partBreak = _partBreakScratch[index];
+
             MHWildsEncryptedFloat encryptedHealth = await Memory.ReadAsync<MHWildsEncryptedFloat>(part.HealthPointer);
             MHWildsEncryptedFloat encryptedMaxHealth = await Memory.ReadAsync<MHWildsEncryptedFloat>(part.MaxHealthPointer);
 
@@ -474,7 +555,6 @@ public sealed class MHWildsMonster : CommonMonster
                     toDispatch: _onNewPartFound,
                     data: partEntity
                 );
-            index++;
         }
     }
 

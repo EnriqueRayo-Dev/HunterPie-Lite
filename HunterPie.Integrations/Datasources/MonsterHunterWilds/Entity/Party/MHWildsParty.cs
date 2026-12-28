@@ -37,7 +37,7 @@ public class MHWildsParty : CommonParty, IUpdatable<UpdateParty>, IUpdatable<Upd
     public void Clear()
     {
         lock (_members)
-            foreach (int id in _members.Keys.ToArray())
+            foreach (nint id in _members.Keys.ToArray())
                 Remove(id);
     }
 

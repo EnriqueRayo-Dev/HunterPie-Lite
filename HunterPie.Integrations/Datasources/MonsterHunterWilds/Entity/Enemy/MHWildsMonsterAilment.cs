@@ -9,6 +9,33 @@ namespace HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Enemy;
 public sealed class MHWildsMonsterAilment(AilmentDefinition definition) : CommonAilment(definition), IUpdatable<MHWildsAilment>, IUpdatable<MHWildsBuildUp>
 {
     private bool _isActive;
+    private bool _countedCurrentActiveCycle;
+    private bool _hasInitializedBuildUp;
+    private bool _hasEverBumpedMax;
+    private bool _pendingCapCheck;
+    private float _maxBuildUpAtProcStart;
+    private float _lastBuildUp;
+    private float _lastMaxBuildUp;
+    private long _lastUpdateMs;
+    private long _lastCounterIncrementMs = long.MinValue / 2;
+
+    /// <summary>Raw active state flag from game memory (covers active mechanics even when Timer.Max == 0).</summary>
+    internal bool IsActiveFlag => _isActive;
+
+    /// <summary>True once a rising buildup ailment triggers a proc and its MaxBuildUp stops increasing (actual game resistance cap).</summary>
+    internal bool IsAtResistanceCap { get; private set; }
+
+    /// <summary>Duration (MaxTimer) observed on the first activation of this status/trap.</summary>
+    internal float InitialActiveDuration { get; private set; }
+
+    /// <summary>Duration (MaxTimer) observed on the most recent activation of this status/trap.</summary>
+    internal float LastActiveDuration { get; private set; }
+
+    /// <summary>Most recent positive buildup jump caused by a hit (used to estimate hits remaining for Parry/Mount/PowerClash).</summary>
+    internal float LastHitDelta { get; private set; }
+
+    /// <summary>Fallback single-hit delta inferred if a 1-hit proc happened before any partial buildup jump was observed.</summary>
+    internal float InferredProcDelta { get; private set; }
 
     public override string Id { get; protected set; } = definition.String;
 
@@ -68,25 +95,142 @@ public sealed class MHWildsMonsterAilment(AilmentDefinition definition) : Common
 
     public override float MaxBuildUp { get; protected set; }
 
+    private long _lastActiveEndMs = long.MinValue / 2;
+
     public void Update(MHWildsAilment data)
     {
-        bool isActive = data.IsActive == 1;
+        bool isActive = data.IsActive == 1 || (data.Timer.Max > 0.1f && data.Timer.Current > 0.05f && data.Timer.Current < data.Timer.Max);
+        long nowMs = Environment.TickCount64;
 
         if (isActive && !_isActive)
-            Counter++;
+        {
+            if (nowMs - _lastCounterIncrementMs > 1500)
+            {
+                Counter++;
+                _lastCounterIncrementMs = nowMs;
+            }
+            _countedCurrentActiveCycle = true;
+
+            if (MaxBuildUp > 0.1f)
+            {
+                _maxBuildUpAtProcStart = MaxBuildUp;
+                _pendingCapCheck = true;
+            }
+        }
+        else if (!isActive && _isActive)
+        {
+            _lastActiveEndMs = nowMs;
+        }
+
+        if (isActive && data.Timer.Max > 0.5f)
+        {
+            LastActiveDuration = data.Timer.Max;
+            if (InitialActiveDuration <= 0.5f)
+                InitialActiveDuration = data.Timer.Max;
+        }
 
         MaxTimer = data.Timer.Max;
-        Timer = data.IsActive switch
-        {
-            1 => MaxTimer - data.Timer.Current,
-            _ => 0
-        };
+        Timer = isActive
+            ? Math.Max(0f, MaxTimer - data.Timer.Current)
+            : 0f;
 
-        _isActive = data.IsActive == 1;
+        _isActive = isActive;
     }
 
     public void Update(MHWildsBuildUp data)
     {
+        long nowMs = Environment.TickCount64;
+
+        if (_hasInitializedBuildUp)
+        {
+            // Track positive hit buildup increment (ignore decay < 0, resets to 0, and clamped final-hit remainders).
+            // Threshold >= 0.25f handles both standard scales (50-200) and small numeric scales (1-5).
+            float delta = data.Current - _lastBuildUp;
+            bool isCappedAtMax = data.Max > 0.1f && data.Current >= data.Max - 0.1f;
+            if (delta >= 0.25f && data.Max > 0.1f && data.Current <= data.Max + 0.5f)
+            {
+                if (!isCappedAtMax || LastHitDelta <= 0.1f || delta > LastHitDelta)
+                {
+                    LastHitDelta = LastHitDelta <= 0.1f
+                        ? delta
+                        : (LastHitDelta * 0.4f) + (delta * 0.6f);
+                }
+            }
+
+            // Catch instant/brief procs (e.g. Parry/Offset starting at Max=1 -> 101/151/201,
+            // Power Clash, Blast, Flash) via:
+            // 1) Resistance bump (MaxBuildUp increases after proc, including 1 -> N), OR
+            // 2) Single-tick drop to near-0 from >= 45% buildup (resistance-cap reset; natural decay is tiny).
+            bool resistanceBumped = _lastMaxBuildUp > 0.1f && data.Max > _lastMaxBuildUp + 0.1f;
+            bool fullBarReset = _lastMaxBuildUp > 0.1f
+                && _lastBuildUp >= Math.Max(0.5f, _lastMaxBuildUp * 0.45f)
+                && data.Current <= (_lastMaxBuildUp * 0.05f)
+                && (nowMs - _lastUpdateMs) <= 1000;
+
+            if (resistanceBumped)
+            {
+                _hasEverBumpedMax = true;
+                _pendingCapCheck = false;
+                IsAtResistanceCap = false;
+            }
+
+            if (resistanceBumped || fullBarReset)
+            {
+                if (LastHitDelta <= 0.1f && InferredProcDelta <= 0.1f && _lastMaxBuildUp > 5f)
+                    InferredProcDelta = Math.Max(1f, _lastMaxBuildUp - _lastBuildUp);
+
+                if (_countedCurrentActiveCycle)
+                {
+                    // Already counted when IsActive transitioned 0 -> 1 for this cycle; avoid double-counting!
+                    if (!_isActive)
+                        _countedCurrentActiveCycle = false;
+                }
+                else if ((nowMs - _lastCounterIncrementMs) > 2000)
+                {
+                    Counter++;
+                    _lastCounterIncrementMs = nowMs;
+                }
+
+                // Instant proc (bar reset to 0) where MaxBuildUp failed to rise after previously rising => real resistance cap!
+                if (fullBarReset && !resistanceBumped && _hasEverBumpedMax && Counter >= 2)
+                {
+                    IsAtResistanceCap = true;
+                    _pendingCapCheck = false;
+                }
+            }
+            else if (!_isActive && _countedCurrentActiveCycle && (nowMs - _lastActiveEndMs) > 1000)
+            {
+                _countedCurrentActiveCycle = false;
+            }
+
+            // Deferred cap check for timed active statuses (e.g. Paralysis/Sleep) once active cycle ends
+            if (_pendingCapCheck)
+            {
+                if (data.Max > _maxBuildUpAtProcStart + 0.1f)
+                {
+                    _hasEverBumpedMax = true;
+                    _pendingCapCheck = false;
+                    IsAtResistanceCap = false;
+                }
+                else if (!_isActive && (nowMs - _lastActiveEndMs) > 600)
+                {
+                    if (_hasEverBumpedMax && Counter >= 2 && data.Max <= _maxBuildUpAtProcStart + 0.1f)
+                        IsAtResistanceCap = true;
+
+                    _pendingCapCheck = false;
+                }
+            }
+        }
+        else
+        {
+            _hasInitializedBuildUp = true;
+        }
+
+        if (data.Max > 0.1f)
+            _lastMaxBuildUp = data.Max;
+
+        _lastBuildUp = data.Current;
+        _lastUpdateMs = nowMs;
         MaxBuildUp = data.Max;
         BuildUp = data.Current;
     }

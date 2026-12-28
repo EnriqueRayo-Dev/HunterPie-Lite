@@ -1,0 +1,243 @@
+using HunterPie.Lite.Backend;
+using HunterPie.Lite.Config;
+using HunterPie.Lite.Localization;
+using System.Drawing;
+using System.Globalization;
+using Vortice.Direct2D1;
+using Vortice.Mathematics;
+
+namespace HunterPie.Lite.Overlay.Widgets;
+
+/// <summary>
+/// Renders HunterPie-style party Damage / DPS meter with a clean 2-line per-player layout
+/// and invariant thousands comma (,) + decimal point (.) formatting so numbers are always crystal clear.
+/// </summary>
+public static class DamageWidgetRenderer
+{
+    private const float Padding = 10f;
+    private const float HeaderHeight = 30f;
+    private const float RowHeight = 46f;
+
+    private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    public static float ResolvePanelWidth(WidgetPlacement? placement)
+    {
+        if (placement is null || placement.Width <= 1f)
+            return WidgetPlacement.DefaultDamageWidth;
+
+        return Math.Clamp(MathF.Round(placement.Width), WidgetPlacement.MinDamageWidth, WidgetPlacement.MaxDamageWidth);
+    }
+
+    public static (float width, float height) Measure(
+        DamageSnapshot damage,
+        DamageWidgetOptions options,
+        WidgetPlacement? placement,
+        bool designMode)
+    {
+        float panelWidth = ResolvePanelWidth(placement);
+
+        if (damage.Members.Count == 0 || (options.ShowOnlyDuringCombat && damage.TotalDamage <= 0))
+        {
+            if (!designMode)
+                return (0f, 0f);
+
+            // Body size only (Design header floats outside so toggling Design Mode NEVER shifts position!)
+            return (panelWidth, HeaderHeight + 8f + (RowHeight * 2f) + Padding);
+        }
+
+        int rows = Math.Min(damage.Members.Count, 8);
+        float contentH = HeaderHeight + 8f + (rows * RowHeight) + Padding;
+        return (panelWidth, contentH);
+    }
+
+    public static void Draw(
+        ID2D1DeviceContext ctx,
+        RenderResources res,
+        LiteLocalizationRepository loc,
+        DamageSnapshot damage,
+        DamageWidgetOptions options,
+        WidgetPlacement placement,
+        bool designMode,
+        bool isHovered,
+        WidgetDragMode activeResizeEdge = WidgetDragMode.None,
+        bool designHeaderAbove = true,
+        bool showDecimals = true)
+    {
+        (float width, float height) = Measure(damage, options, placement, designMode);
+        if (width <= 0f || height <= 0f)
+            return;
+
+        var panelRect = new RoundedRectangle(new RectangleF(0f, 0f, width, height), 7f, 7f);
+        ctx.FillRoundedRectangle(panelRect, res.PanelBg);
+        ctx.DrawRoundedRectangle(panelRect, res.PanelBorder, 1f);
+
+        // When in Design Mode without live combat data, render a realistic up-to-date preview header + rows
+        DamageSnapshot displayDamage = (designMode && damage.Members.Count == 0)
+            ? CreatePreviewDamage(loc)
+            : damage;
+
+        // --- Header bar: Total damage + fight timer (+ quest deaths if in quest) ---
+        var hdrRect = new RoundedRectangle(new RectangleF(1f, 1f, width - 2f, HeaderHeight - 1f), 6f, 6f);
+        ctx.FillRoundedRectangle(hdrRect, res.HeaderBg);
+
+        TimeSpan elapsed = TimeSpan.FromSeconds(Math.Max(0f, displayDamage.ElapsedSeconds));
+        string timerStr = elapsed.TotalHours >= 1.0
+            ? $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}"
+            : $"{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+
+        bool isLastLife = displayDamage.QuestMaxDeaths > 0 && (displayDamage.QuestMaxDeaths - displayDamage.QuestDeaths) <= 1;
+        string rightHeader = displayDamage.QuestMaxDeaths > 0
+            ? $"{timerStr}  •  ☠ {displayDamage.QuestDeaths}/{displayDamage.QuestMaxDeaths}"
+            : timerStr;
+
+        float rightHeaderW = 126f;
+        ctx.DrawText(
+            $"{loc.UiText("TOTAL_DAMAGE")}: {displayDamage.TotalDamage.ToString("#,##0", Inv)}",
+            res.SubtitleFont,
+            new Rect(Padding, 0f, width - rightHeaderW - Padding - 6f, HeaderHeight),
+            res.TextPrimary,
+            DrawTextOptions.Clip
+        );
+        ctx.DrawText(
+            rightHeader,
+            res.BodyRightFont,
+            new Rect(width - rightHeaderW - Padding, 0f, rightHeaderW, HeaderHeight),
+            isLastLife ? res.HealthRed : res.TextSecondary,
+            DrawTextOptions.Clip
+        );
+
+        float cursorY = HeaderHeight + 6f;
+
+        int maxDamage = 1;
+        for (int i = 0; i < displayDamage.Members.Count; i++)
+        {
+            if (displayDamage.Members[i].Damage > maxDamage)
+                maxDamage = displayDamage.Members[i].Damage;
+        }
+
+        int rows = Math.Min(displayDamage.Members.Count, 8);
+        for (int i = 0; i < rows; i++)
+        {
+            PartyMemberSnapshot member = displayDamage.Members[i];
+            DrawMemberRow(ctx, res, member, options, maxDamage, cursorY + (i * RowHeight), width, showDecimals);
+        }
+
+        if (designMode)
+        {
+            MonsterWidgetRenderer.DrawDesignFrame(ctx, res, loc, width, height, placement, isHovered, "WIDGET_DAMAGE", activeResizeEdge, designHeaderAbove);
+        }
+    }
+
+    private static DamageSnapshot CreatePreviewDamage(LiteLocalizationRepository loc)
+    {
+        var sample1 = new PartyMemberSnapshot(
+            loc.IsSpanish ? "Cazador 1" : "Hunter 1",
+            Core.Game.Enums.Weapon.Longsword,
+            loc.LocalizeWeapon(Core.Game.Enums.Weapon.Longsword),
+            42650, 131.6f, 0.58f, 0, true, false);
+        var sample2 = new PartyMemberSnapshot(
+            loc.IsSpanish ? "Cazador 2" : "Hunter 2",
+            Core.Game.Enums.Weapon.Bow,
+            loc.LocalizeWeapon(Core.Game.Enums.Weapon.Bow),
+            30890, 95.3f, 0.42f, 1, false, false);
+        return new DamageSnapshot(73540, 324f, 0, 3, [sample1, sample2]);
+    }
+
+    private static void DrawMemberRow(
+        ID2D1DeviceContext ctx,
+        RenderResources res,
+        PartyMemberSnapshot member,
+        DamageWidgetOptions options,
+        int maxDamage,
+        float y,
+        float panelWidth,
+        bool showDecimals)
+    {
+        float innerW = panelWidth - (Padding * 2f);
+
+        if (member.IsMyself)
+        {
+            ctx.FillRoundedRectangle(
+                new RoundedRectangle(new RectangleF(Padding - 4f, y, innerW + 8f, RowHeight - 4f), 4f, 4f),
+                res.LocalPlayerHighlight
+            );
+        }
+
+        int brushIdx = member.IsNpc
+            ? res.PlayerSlotBrushes.Length - 1
+            : Math.Clamp(member.Slot, 0, res.PlayerSlotBrushes.Length - 2);
+        ID2D1SolidColorBrush slotBrush = res.PlayerSlotBrushes[brushIdx];
+
+        // --- Official HunterPie Weapon Vector Icon on the left of Lines 1-2 ---
+        float iconColW = 0f;
+        if (options.ShowWeaponIcon && res.Icons.DrawWeapon(ctx, member.Weapon, Padding, y + 4f, 24f))
+            iconColW = 28f;
+
+        float textX = Padding + iconColW;
+        float textW = innerW - iconColW;
+
+        // --- Line 1: Player Name [+ Weapon] (left) | Contribution % (right, fixed non-overlapping column) ---
+        float pctColW = options.ShowPercentage ? 58f : 0f;
+        float nameColW = textW - pctColW - (pctColW > 0f ? 6f : 0f);
+
+        string nameLabel = options.ShowWeapon
+            ? $"{member.Name}  [{member.WeaponName}]"
+            : member.Name;
+
+        ctx.DrawText(
+            nameLabel,
+            member.IsMyself ? res.SubtitleFont : res.BodyFont,
+            new Rect(textX, y + 1f, nameColW, 16f),
+            res.TextPrimary,
+            DrawTextOptions.Clip
+        );
+
+        if (options.ShowPercentage)
+        {
+            string pctFmt = showDecimals ? "0.0" : "0";
+            ctx.DrawText(
+                $"{(member.Percentage * 100f).ToString(pctFmt, Inv)}%",
+                res.BodyRightFont,
+                new Rect(textX + textW - pctColW, y + 1f, pctColW, 16f),
+                slotBrush,
+                DrawTextOptions.Clip
+            );
+        }
+
+        // --- Line 2: Total Damage (left) | Real DPS/s (right) with thousands comma + optional decimal point ---
+        float halfW = (textW - 8f) * 0.5f;
+        string dmgText = $"DMG  {member.Damage.ToString("#,##0", Inv)}";
+        ctx.DrawText(
+            dmgText,
+            res.SmallFont,
+            new Rect(textX, y + 17f, halfW, 14f),
+            res.TextSecondary,
+            DrawTextOptions.Clip
+        );
+
+        if (options.ShowDps)
+        {
+            string dpsFmt = showDecimals ? "#,##0.0" : "#,##0";
+            string dpsText = $"DPS  {member.Dps.ToString(dpsFmt, Inv)}/s";
+            ctx.DrawText(
+                dpsText,
+                res.SmallRightFont,
+                new Rect(textX + halfW + 8f, y + 17f, halfW, 14f),
+                res.TextPrimary,
+                DrawTextOptions.Clip
+            );
+        }
+
+        // --- Progress Bar ---
+        float barY = y + 33f;
+        float barH = 6f;
+        ctx.FillRoundedRectangle(new RoundedRectangle(new RectangleF(Padding, barY, innerW, barH), 3f, 3f), res.TrackBg);
+
+        float barRatio = maxDamage > 0 ? Math.Clamp((float)member.Damage / maxDamage, 0f, 1f) : 0f;
+        if (barRatio > 0.005f)
+        {
+            float fillW = Math.Max(4f, innerW * barRatio);
+            ctx.FillRoundedRectangle(new RoundedRectangle(new RectangleF(Padding, barY, fillW, barH), 3f, 3f), slotBrush);
+        }
+    }
+}

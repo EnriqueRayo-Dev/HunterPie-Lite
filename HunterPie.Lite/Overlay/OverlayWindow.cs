@@ -1,0 +1,1168 @@
+using HunterPie.Lite.Backend;
+using HunterPie.Lite.Config;
+using HunterPie.Lite.Localization;
+using HunterPie.Lite.Native;
+using HunterPie.Lite.Overlay.Widgets;
+using System.Diagnostics;
+using System.Drawing;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using Vortice.Direct2D1;
+using Vortice.Mathematics;
+
+namespace HunterPie.Lite.Overlay;
+
+/// <summary>
+/// Single-HWND DirectComposition + Direct2D overlay window.
+/// - Normal Mode: WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP (100% click-through to game & Windows).
+/// - Design Mode: blocks clicks into the game underneath with a subtle dark veil so misclicks NEVER hit game menus/exit,
+///   while automatically exiting & saving if you press Esc/ScrollLock, right-click the backdrop, click the exit button, or Alt+Tab away!
+/// - Matches HunterPie visibility rules: Damage widget shows in hunting zone/quest, Monster widget follows target filter,
+///   hides on game UI open (optional) and hides when game loses focus.
+/// </summary>
+public sealed class OverlayWindow : IDisposable
+{
+    private const int HotkeyDesignModeId = 1;
+    private const int HotkeyToggleOverlayId = 2;
+    private const int HotkeyEscapeDesignId = 3;
+
+    private const nuint RenderThrottleTimerId = 10;
+    private const nuint BoundsSyncTimerId = 11;
+
+    private static readonly double TicksToMs = 1000.0 / Stopwatch.Frequency;
+
+    private readonly LiteConfig _config;
+    private readonly LiteLocalizationRepository _localization;
+    private readonly WidgetLayoutManager _layout;
+    private readonly DesignSettingsPanel _settingsPanel;
+    private readonly ArkveldEasterEgg _arkveldEasterEgg = new();
+    private readonly Win32.WndProcDelegate _wndProcDelegate;
+    private readonly Win32.WinEventDelegate _winEventDelegate;
+
+    private nint _hwnd;
+    private nint _foregroundHook;
+    private nint _locationHook;
+    private nint _minimizeHook;
+    private DirectCompositionSurface? _surface;
+
+    private OverlaySnapshot _snapshot = OverlaySnapshot.Empty;
+    private bool _designMode;
+    private bool _isClickThrough = true;
+    private bool _isDirty = true;
+    private bool _renderTimerArmed;
+    private long _lastRenderTimestamp;
+    private bool _isVisible;
+    private nint _trackedGameHwnd;
+    private Win32.RECT _currentBounds;
+    private List<Win32.DisplayMonitorInfo> _monitors = new();
+    private Win32.RECT _uiAnchorPixelRect;
+    private bool _disposed;
+
+    private RectangleF _bannerBounds;
+    private RectangleF _configButtonBounds;
+    private RectangleF _exitButtonBounds;
+    private bool _configButtonHovered;
+    private bool _exitButtonHovered;
+
+    public nint Handle => _hwnd;
+    public bool IsDesignMode => _designMode;
+    public DesignSettingsPanel SettingsPanel => _settingsPanel;
+
+    public event Action<bool>? DesignModeChanged;
+    public event Action<bool>? OverlayVisibilityToggled;
+    public event Action<uint, nint>? TrayMessageReceived;
+    public event Action<int>? MenuCommandReceived;
+
+    public OverlayWindow(LiteConfig config, LiteLocalizationRepository localization)
+    {
+        _config = config;
+        _localization = localization;
+        _layout = new WidgetLayoutManager(config);
+        _settingsPanel = new DesignSettingsPanel(config, localization);
+        _settingsPanel.ConfigureEasterEgg(
+            triggerEasterEgg: () =>
+            {
+                if (_arkveldEasterEgg.Trigger())
+                    RenderNow();
+            },
+            isEasterEggActive: () => _arkveldEasterEgg.IsActive);
+        _wndProcDelegate = WndProc;
+        _winEventDelegate = OnWinEvent;
+
+        CreateNativeWindow();
+        RegisterHotkeys();
+        InstallWinEventHooks();
+    }
+
+    public void UpdateSnapshot(OverlaySnapshot snapshot)
+    {
+        Volatile.Write(ref _snapshot, snapshot);
+        if (_hwnd != IntPtr.Zero && !_disposed)
+            Win32.PostMessageW(_hwnd, Win32.WM_OVERLAY_DIRTY, 0, 0);
+    }
+
+    public void RequestRedraw()
+    {
+        if (_hwnd != IntPtr.Zero && !_disposed)
+            Win32.PostMessageW(_hwnd, Win32.WM_OVERLAY_DIRTY, 0, 0);
+    }
+
+    public void SetDesignMode(bool enabled)
+    {
+        if (_designMode == enabled)
+            return;
+
+        _designMode = enabled;
+        _configButtonHovered = false;
+        _exitButtonHovered = false;
+
+        if (_designMode)
+        {
+            _settingsPanel.IsOpen = true;
+            Win32.RegisterHotKey(_hwnd, HotkeyEscapeDesignId, Win32.MOD_NOREPEAT, Win32.VK_ESCAPE);
+            // Take true foreground focus away from MH Wilds so Raw Input / DirectInput mouse & keyboard
+            // CANNOT reach the game while editing widgets!
+            SetClickThrough(false);
+            UpdateVisibilityAndBounds();
+            Win32.ForceForegroundWindow(_hwnd);
+        }
+        else
+        {
+            Win32.UnregisterHotKey(_hwnd, HotkeyEscapeDesignId);
+            bool wasDragging = _layout.OnPointerUp() | _settingsPanel.OnPointerUp();
+            if (wasDragging)
+                Win32.ReleaseCapture();
+            SetClickThrough(true);
+            _config.Save();
+
+            // Return foreground focus cleanly back to MH Wilds if our overlay was the active window
+            if (_trackedGameHwnd != IntPtr.Zero
+                && Win32.IsWindow(_trackedGameHwnd)
+                && !Win32.IsIconic(_trackedGameHwnd)
+                && Win32.GetForegroundWindow() == _hwnd)
+            {
+                Win32.ForceForegroundWindow(_trackedGameHwnd);
+            }
+        }
+
+        DesignModeChanged?.Invoke(_designMode);
+        UpdateVisibilityAndBounds();
+        RenderNow();
+    }
+
+    public void ToggleDesignMode() => SetDesignMode(!_designMode);
+
+    public void ToggleOverlayEnabled()
+    {
+        _config.OverlayEnabled = !_config.OverlayEnabled;
+        _config.Save();
+        OverlayVisibilityToggled?.Invoke(_config.OverlayEnabled);
+        UpdateVisibilityAndBounds();
+        if (_isVisible)
+            RenderNow();
+    }
+
+    public void ResetLayout()
+    {
+        float dipW = _surface?.DipWidth ?? 1920f;
+        float dipH = _surface?.DipHeight ?? 1080f;
+        _layout.ResetDefaults(dipW, dipH, GetUiAnchorDipRect(dipW, dipH));
+        _config.Save();
+        RequestRedraw();
+    }
+
+    public void ApplyDisplayTargetChange()
+    {
+        _settingsPanel.ResetDefaultPosition();
+        UpdateVisibilityAndBounds();
+        RenderNow();
+    }
+
+    public void RequestExit()
+    {
+        if (_hwnd != IntPtr.Zero)
+            Win32.PostMessageW(_hwnd, Win32.WM_APP_EXIT, 0, 0);
+    }
+
+    public void RunMessageLoop()
+    {
+        UpdateVisibilityAndBounds();
+        RenderNow();
+
+        while (Win32.GetMessageW(out Win32.MSG msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            Win32.TranslateMessage(ref msg);
+            Win32.DispatchMessageW(ref msg);
+        }
+    }
+
+    private void CreateNativeWindow()
+    {
+        nint hInstance = Win32.GetModuleHandleW(null);
+        const string className = "HunterPieLiteOverlayWindowClass";
+
+        var wc = new Win32.WNDCLASSEXW
+        {
+            cbSize = (uint)Marshal.SizeOf<Win32.WNDCLASSEXW>(),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+            hInstance = hInstance,
+            hCursor = Win32.LoadCursorW(IntPtr.Zero, Win32.IDC_ARROW),
+            lpszClassName = className
+        };
+
+        Win32.RegisterClassExW(ref wc);
+
+        _monitors = Win32.GetMonitors();
+        _currentBounds = _monitors.Count > 0 ? _monitors[0].Bounds : Win32.GetPrimaryMonitorRect();
+        _uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = _currentBounds.Width, Bottom = _currentBounds.Height };
+
+        uint exStyle = Win32.WS_EX_NOREDIRECTIONBITMAP
+            | Win32.WS_EX_TOPMOST
+            | Win32.WS_EX_TOOLWINDOW
+            | Win32.WS_EX_NOACTIVATE
+            | Win32.WS_EX_LAYERED
+            | Win32.WS_EX_TRANSPARENT;
+
+        _hwnd = Win32.CreateWindowExW(
+            dwExStyle: exStyle,
+            lpClassName: className,
+            lpWindowName: "HunterPie.Lite Overlay",
+            dwStyle: Win32.WS_POPUP,
+            x: _currentBounds.Left,
+            y: _currentBounds.Top,
+            nWidth: _currentBounds.Width,
+            nHeight: _currentBounds.Height,
+            hWndParent: IntPtr.Zero,
+            hMenu: IntPtr.Zero,
+            hInstance: hInstance,
+            lpParam: IntPtr.Zero
+        );
+
+        if (_hwnd == IntPtr.Zero)
+            throw new InvalidOperationException($"Failed to create overlay window (Win32 error {Marshal.GetLastWin32Error()}).");
+
+        uint dpi = Win32.GetDpiForWindow(_hwnd);
+        _surface = new DirectCompositionSurface(_hwnd, _currentBounds.Width, _currentBounds.Height, dpi == 0 ? 96f : dpi);
+
+        Win32.SetTimer(_hwnd, BoundsSyncTimerId, 2000, IntPtr.Zero);
+    }
+
+    private void RegisterHotkeys()
+    {
+        if (_config.DesignModeVirtualKey != 0)
+            Win32.RegisterHotKey(_hwnd, HotkeyDesignModeId, Win32.MOD_NOREPEAT, _config.DesignModeVirtualKey);
+
+        if (_config.ToggleOverlayVirtualKey != 0)
+            Win32.RegisterHotKey(_hwnd, HotkeyToggleOverlayId, Win32.MOD_NOREPEAT, _config.ToggleOverlayVirtualKey);
+    }
+
+    private void InstallWinEventHooks()
+    {
+        const uint flags = Win32.WINEVENT_OUTOFCONTEXT | Win32.WINEVENT_SKIPOWNPROCESS;
+
+        _foregroundHook = Win32.SetWinEventHook(
+            Win32.EVENT_SYSTEM_FOREGROUND,
+            Win32.EVENT_SYSTEM_FOREGROUND,
+            IntPtr.Zero,
+            _winEventDelegate,
+            0, 0, flags);
+
+        _locationHook = Win32.SetWinEventHook(
+            Win32.EVENT_OBJECT_LOCATIONCHANGE,
+            Win32.EVENT_OBJECT_LOCATIONCHANGE,
+            IntPtr.Zero,
+            _winEventDelegate,
+            0, 0, flags);
+
+        _minimizeHook = Win32.SetWinEventHook(
+            Win32.EVENT_SYSTEM_MINIMIZESTART,
+            Win32.EVENT_SYSTEM_MINIMIZEEND,
+            IntPtr.Zero,
+            _winEventDelegate,
+            0, 0, flags);
+    }
+
+    private void OnWinEvent(nint hWinEventHook, uint eventType, nint hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+    {
+        if (_disposed || _hwnd == IntPtr.Zero)
+            return;
+
+        if (eventType == Win32.EVENT_OBJECT_LOCATIONCHANGE && (idObject != 0 || hwnd != _trackedGameHwnd))
+            return;
+
+        // If user Alt+Tabs or presses Win key away from the game while in Design Mode, auto-exit Design Mode cleanly
+        // so Windows / other apps are NEVER blocked!
+        if (eventType == Win32.EVENT_SYSTEM_FOREGROUND
+            && _designMode
+            && hwnd != IntPtr.Zero
+            && hwnd != _hwnd
+            && hwnd != _trackedGameHwnd)
+        {
+            Win32.PostMessageW(_hwnd, Win32.WM_HOTKEY, (nuint)HotkeyEscapeDesignId, 0);
+            return;
+        }
+
+        Win32.PostMessageW(_hwnd, Win32.WM_GAME_BOUNDS_CHANGED, 0, 0);
+    }
+
+    private void SetClickThrough(bool clickThrough)
+    {
+        if (_hwnd == IntPtr.Zero || _isClickThrough == clickThrough)
+            return;
+
+        _isClickThrough = clickThrough;
+        long exStyle = Win32.GetWindowLongPtr(_hwnd, Win32.GWL_EXSTYLE).ToInt64();
+        if (clickThrough)
+            exStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_NOACTIVATE;
+        else
+            exStyle &= ~(long)(Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_NOACTIVATE);
+
+        Win32.SetWindowLongPtr(_hwnd, Win32.GWL_EXSTYLE, new nint(exStyle));
+        Win32.SetWindowPos(
+            _hwnd,
+            IntPtr.Zero,
+            0, 0, 0, 0,
+            Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOZORDER | Win32.SWP_NOACTIVATE | Win32.SWP_FRAMECHANGED
+        );
+    }
+
+    private Win32.RECT ResolveDesiredBounds(bool hasTrackedWindow, Win32.RECT gameRect, out uint desiredDpi, out Win32.RECT uiAnchorPixelRect)
+    {
+        _monitors = Win32.GetMonitors();
+        Win32.DisplayMonitorInfo primary = _monitors.Count > 0
+            ? _monitors[0]
+            : new Win32.DisplayMonitorInfo(1, @"\\.\DISPLAY1", Win32.GetPrimaryMonitorRect(), 96, true);
+
+        string target = _config.DisplayTarget;
+
+        // 1. Span ALL connected monitors (full virtual desktop so widgets can live on Monitor 1 & Monitor 2 simultaneously)
+        if (string.Equals(target, LiteConfig.DisplayTargetAllMonitors, StringComparison.OrdinalIgnoreCase) && _monitors.Count >= 2)
+        {
+            Win32.RECT virt = Win32.GetVirtualScreenRect();
+            desiredDpi = primary.Dpi;
+            uiAnchorPixelRect = new Win32.RECT
+            {
+                Left = primary.Bounds.Left - virt.Left,
+                Top = primary.Bounds.Top - virt.Top,
+                Right = primary.Bounds.Right - virt.Left,
+                Bottom = primary.Bounds.Bottom - virt.Top
+            };
+            return virt;
+        }
+
+        // 2. Pinned to a specific monitor (e.g. Monitor 2)
+        if (!string.IsNullOrWhiteSpace(target)
+            && !string.Equals(target, LiteConfig.DisplayTargetGameWindow, StringComparison.OrdinalIgnoreCase))
+        {
+            for (int i = 0; i < _monitors.Count; i++)
+            {
+                if (string.Equals(_monitors[i].DeviceName, target, StringComparison.OrdinalIgnoreCase))
+                {
+                    Win32.RECT mRect = _monitors[i].Bounds;
+                    desiredDpi = _monitors[i].Dpi;
+                    uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = mRect.Width, Bottom = mRect.Height };
+                    return mRect;
+                }
+            }
+        }
+
+        // 3. Default ("GameWindow"): follow MH Wilds window if open, else primary monitor
+        if (hasTrackedWindow)
+        {
+            nint gameMon = Win32.MonitorFromWindow(_trackedGameHwnd, Win32.MONITOR_DEFAULTTONEAREST);
+            desiredDpi = Win32.GetMonitorDpi(gameMon);
+            uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = gameRect.Width, Bottom = gameRect.Height };
+            return gameRect;
+        }
+
+        desiredDpi = primary.Dpi;
+        uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = primary.Bounds.Width, Bottom = primary.Bounds.Height };
+        return primary.Bounds;
+    }
+
+    private RectangleF GetUiAnchorDipRect(float dipW, float dipH)
+    {
+        if (_uiAnchorPixelRect.Width <= 0 || _uiAnchorPixelRect.Height <= 0)
+            return new RectangleF(0f, 0f, dipW, dipH);
+
+        float dpi = _surface?.Dpi ?? 96f;
+        float invScale = 96f / dpi;
+        return new RectangleF(
+            _uiAnchorPixelRect.Left * invScale,
+            _uiAnchorPixelRect.Top * invScale,
+            _uiAnchorPixelRect.Width * invScale,
+            _uiAnchorPixelRect.Height * invScale
+        );
+    }
+
+    private void UpdateVisibilityAndBounds()
+    {
+        if (_layout.DraggingKind != WidgetKind.None || _settingsPanel.IsDragging)
+            return;
+
+        OverlaySnapshot snap = Volatile.Read(ref _snapshot);
+        _trackedGameHwnd = snap.GameWindowHandle;
+
+        Win32.RECT gameRect = default;
+        bool hasTrackedWindow = _trackedGameHwnd != IntPtr.Zero
+            && Win32.TryGetClientScreenRect(_trackedGameHwnd, out gameRect);
+
+        Win32.RECT desiredRect = ResolveDesiredBounds(hasTrackedWindow, gameRect, out uint desiredDpi, out Win32.RECT anchorRect);
+        _uiAnchorPixelRect = anchorRect;
+
+        bool shouldBeVisible = DetermineShouldShow(snap, hasTrackedWindow);
+
+        if (!shouldBeVisible)
+        {
+            if (_isVisible)
+            {
+                Win32.ShowWindow(_hwnd, Win32.SW_HIDE);
+                _isVisible = false;
+            }
+            return;
+        }
+
+        bool boundsChanged = desiredRect.Left != _currentBounds.Left
+            || desiredRect.Top != _currentBounds.Top
+            || desiredRect.Width != _currentBounds.Width
+            || desiredRect.Height != _currentBounds.Height;
+
+        bool dpiChanged = _surface is not null && Math.Abs(_surface.Dpi - desiredDpi) > 0.5f;
+
+        if (boundsChanged || dpiChanged || !_isVisible)
+        {
+            _currentBounds = desiredRect;
+            uint flags = _designMode
+                ? Win32.SWP_SHOWWINDOW
+                : (Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
+            Win32.SetWindowPos(
+                _hwnd,
+                Win32.HWND_TOPMOST,
+                desiredRect.Left,
+                desiredRect.Top,
+                desiredRect.Width,
+                desiredRect.Height,
+                flags
+            );
+            _isVisible = true;
+
+            float effectiveDpi = desiredDpi >= 48 ? desiredDpi : (Win32.GetDpiForWindow(_hwnd) is var d && d > 0 ? d : 96f);
+            _surface?.Resize(desiredRect.Width, desiredRect.Height, effectiveDpi);
+            _isDirty = true;
+        }
+    }
+
+    private bool ShouldShowMonsterWidget(OverlaySnapshot snap)
+    {
+        if (!_config.MonsterWidget.Enabled)
+            return false;
+
+        if (_designMode)
+            return true;
+
+        return snap.Monsters.Count > 0;
+    }
+
+    private bool ShouldShowDamageWidget(OverlaySnapshot snap)
+    {
+        if (!_config.DamageWidget.Enabled)
+            return false;
+
+        if (_designMode)
+            return true;
+
+        // Matches HunterPie MeterViewV2: visible only while in a hunting zone or active quest (hidden in village/camp)
+        if (snap.ConnectionState == BackendConnectionState.Attached && !snap.IsInHuntingZone && !snap.IsInQuest)
+            return false;
+
+        if (snap.Damage.Members.Count == 0)
+            return false;
+
+        if (_config.DamageOptions.ShowOnlyDuringCombat && snap.Damage.TotalDamage <= 0)
+            return false;
+
+        return true;
+    }
+
+    private bool DetermineShouldShow(OverlaySnapshot snap, bool hasTrackedWindow)
+    {
+        if (!_config.OverlayEnabled)
+            return false;
+
+        if (_designMode)
+            return true;
+
+        if (snap.ConnectionState == BackendConnectionState.Demo)
+            return true;
+
+        if (snap.ConnectionState != BackendConnectionState.Attached)
+            return false;
+
+        if (!hasTrackedWindow)
+            return false;
+
+        if (_config.HideWhenUnfocused)
+        {
+            nint fg = Win32.GetForegroundWindow();
+            if (fg != _trackedGameHwnd && fg != _hwnd)
+                return false;
+        }
+
+        if (_config.HideWhenGameUiOpen && snap.IsGameUiOpen)
+            return false;
+
+        return ShouldShowMonsterWidget(snap) || ShouldShowDamageWidget(snap);
+    }
+
+    private void ScheduleRender()
+    {
+        _isDirty = true;
+
+        if (!_isVisible)
+            return;
+
+        if (_layout.DraggingKind != WidgetKind.None || _settingsPanel.IsDragging)
+        {
+            double elapsedDragMs = (Stopwatch.GetTimestamp() - _lastRenderTimestamp) * TicksToMs;
+            if (elapsedDragMs >= 4.0)
+            {
+                RenderNow();
+            }
+            else if (!_renderTimerArmed)
+            {
+                Win32.SetTimer(_hwnd, RenderThrottleTimerId, 10, IntPtr.Zero);
+                _renderTimerArmed = true;
+            }
+            return;
+        }
+
+        int maxFps = _designMode ? 60 : Math.Clamp(_config.MaxOverlayFps, 10, 60);
+        double minIntervalMs = 1000.0 / maxFps;
+        double elapsedMs = (Stopwatch.GetTimestamp() - _lastRenderTimestamp) * TicksToMs;
+
+        if (elapsedMs >= minIntervalMs)
+        {
+            RenderNow();
+        }
+        else if (!_renderTimerArmed)
+        {
+            uint waitMs = (uint)Math.Max(10.0, Math.Ceiling(minIntervalMs - elapsedMs));
+            Win32.SetTimer(_hwnd, RenderThrottleTimerId, waitMs, IntPtr.Zero);
+            _renderTimerArmed = true;
+        }
+    }
+
+    private void RenderNow()
+    {
+        if (_renderTimerArmed)
+        {
+            Win32.KillTimer(_hwnd, RenderThrottleTimerId);
+            _renderTimerArmed = false;
+        }
+
+        if (!_isVisible || _surface is null || _disposed)
+            return;
+
+        _isDirty = false;
+        _lastRenderTimestamp = Stopwatch.GetTimestamp();
+
+        OverlaySnapshot snap = Volatile.Read(ref _snapshot);
+        _surface.Render((ctx, res, dipW, dipH) => DrawFrame(ctx, res, snap, dipW, dipH));
+
+        // Animate smoothly ONLY while Easter Egg is playing OR at least one visible ailment is almost ready;
+        // never re-arm during active drag, and stay completely off when idle (0% idle GPU/CPU).
+        bool isDragging = _layout.DraggingKind != WidgetKind.None || _settingsPanel.IsDragging;
+        if (_arkveldEasterEgg.IsActive)
+        {
+            Win32.SetTimer(_hwnd, RenderThrottleTimerId, 16, IntPtr.Zero);
+            _renderTimerArmed = true;
+            _isDirty = true;
+        }
+        else if (!isDragging && ShouldShowMonsterWidget(snap) && HasAlmostReadyAilment(snap))
+        {
+            uint pulseIntervalMs = (uint)Math.Max(33, 1000 / Math.Clamp(_config.MaxOverlayFps, 10, 60));
+            Win32.SetTimer(_hwnd, RenderThrottleTimerId, pulseIntervalMs, IntPtr.Zero);
+            _renderTimerArmed = true;
+            _isDirty = true;
+        }
+    }
+
+    private bool HasAlmostReadyAilment(OverlaySnapshot snap)
+    {
+        if (!_config.MonsterOptions.ShowAilments || !_config.MonsterOptions.EnableAlmostReadyPulse)
+            return false;
+
+        if (snap.Monsters.Count == 0)
+            return _designMode; // Design Mode preview monster includes almost-ready pulsing pills
+
+        int visibleCards = Math.Min(snap.Monsters.Count, 3);
+        for (int i = 0; i < visibleCards; i++)
+        {
+            IReadOnlyList<AilmentSnapshot> ailments = snap.Monsters[i].Ailments;
+            for (int j = 0; j < ailments.Count; j++)
+            {
+                if (ailments[j].IsAlmostReady)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private void DrawFrame(ID2D1DeviceContext ctx, RenderResources res, OverlaySnapshot snap, float dipW, float dipH)
+    {
+        // In Design Mode, draw a subtle protective veil over the game so misclicks cannot hit game menus/exit
+        RectangleF uiAnchor = GetUiAnchorDipRect(dipW, dipH);
+        if (_designMode)
+        {
+            ctx.FillRectangle(new Vortice.RawRectF(0f, 0f, dipW, dipH), res.DesignBackdropBg);
+
+            // In All-Monitors span mode, draw subtle screen guide frames + labels so you can see where each monitor starts/ends
+            if (string.Equals(_config.DisplayTarget, LiteConfig.DisplayTargetAllMonitors, StringComparison.OrdinalIgnoreCase) && _monitors.Count >= 2)
+            {
+                float invScale = 96f / (_surface?.Dpi ?? 96f);
+                for (int i = 0; i < _monitors.Count; i++)
+                {
+                    Win32.DisplayMonitorInfo m = _monitors[i];
+                    float mx = (m.Bounds.Left - _currentBounds.Left) * invScale;
+                    float my = (m.Bounds.Top - _currentBounds.Top) * invScale;
+                    float mw = m.Bounds.Width * invScale;
+                    float mh = m.Bounds.Height * invScale;
+
+                    ctx.DrawRectangle(new Vortice.RawRectF(mx + 1f, my + 1f, mx + mw - 1f, my + mh - 1f), res.MonitorGuideBorder, 1.5f);
+
+                    string monLabel = m.IsPrimary
+                        ? $"{_localization.UiText("MONITOR_SHORT")} {m.Index} ({_localization.UiText("MONITOR_PRIMARY_SHORT")})  •  {m.Bounds.Width}×{m.Bounds.Height}"
+                        : $"{_localization.UiText("MONITOR_SHORT")} {m.Index}  •  {m.Bounds.Width}×{m.Bounds.Height}";
+                    var tagRect = new RoundedRectangle(new RectangleF(mx + 10f, my + mh - 30f, 210f, 20f), 4f, 4f);
+                    ctx.FillRoundedRectangle(tagRect, res.DesignBannerBg);
+                    ctx.DrawRoundedRectangle(tagRect, res.MonitorGuideBorder, 0.9f);
+                    ctx.DrawText(monLabel, res.BadgeFont, new Rect(mx + 12f, my + mh - 30f, 206f, 20f), res.TextSecondary, DrawTextOptions.Clip);
+                }
+            }
+
+            float exitBtnW = 148f;
+            float cfgBtnW = 86f;
+            float bannerW = Math.Min(uiAnchor.Width - 32f, 880f);
+            float bannerX = uiAnchor.X + ((uiAnchor.Width - bannerW) * 0.5f);
+            float bannerY = uiAnchor.Y + 10f;
+            float bannerH = 30f;
+
+            _bannerBounds = new RectangleF(bannerX, bannerY, bannerW, bannerH);
+            _exitButtonBounds = new RectangleF(bannerX + bannerW - exitBtnW - 4f, bannerY + 4f, exitBtnW, bannerH - 8f);
+            _configButtonBounds = new RectangleF(_exitButtonBounds.X - cfgBtnW - 6f, bannerY + 4f, cfgBtnW, bannerH - 8f);
+
+            var bannerRect = new RoundedRectangle(_bannerBounds, 6f, 6f);
+            ctx.FillRoundedRectangle(bannerRect, res.DesignBannerBg);
+            ctx.DrawRoundedRectangle(bannerRect, res.DesignBorder, 1.2f);
+
+            ctx.DrawText(
+                _localization.UiText("DESIGN_MODE_BANNER"),
+                res.BannerFont,
+                new Rect(bannerX + 10f, bannerY, bannerW - exitBtnW - cfgBtnW - 26f, bannerH),
+                res.TextPrimary,
+                DrawTextOptions.Clip
+            );
+
+            bool cfgActive = _settingsPanel.IsOpen;
+            var cfgRect = new RoundedRectangle(_configButtonBounds, 4f, 4f);
+            ctx.FillRoundedRectangle(cfgRect, (_configButtonHovered || cfgActive) ? res.DesignBorder : res.DesignHeaderBg);
+            ctx.DrawRoundedRectangle(cfgRect, res.DesignBorder, 1f);
+            ctx.DrawText(
+                _localization.UiText("DESIGN_MODE_CONFIG_BTN"),
+                res.BadgeFont,
+                new Rect(_configButtonBounds.X, _configButtonBounds.Y, _configButtonBounds.Width, _configButtonBounds.Height),
+                (_configButtonHovered || cfgActive) ? res.TrackBg : res.TextPrimary,
+                DrawTextOptions.Clip
+            );
+
+            var btnRect = new RoundedRectangle(_exitButtonBounds, 4f, 4f);
+            ctx.FillRoundedRectangle(btnRect, _exitButtonHovered ? res.DesignBorder : res.DesignHeaderBg);
+            ctx.DrawRoundedRectangle(btnRect, res.DesignBorder, 1f);
+            ctx.DrawText(
+                _localization.UiText("DESIGN_MODE_EXIT_BTN"),
+                res.BadgeFont,
+                new Rect(_exitButtonBounds.X, _exitButtonBounds.Y, _exitButtonBounds.Width, _exitButtonBounds.Height),
+                _exitButtonHovered ? res.TrackBg : res.TextPrimary,
+                DrawTextOptions.Clip
+            );
+        }
+        else
+        {
+            _bannerBounds = RectangleF.Empty;
+            _configButtonBounds = RectangleF.Empty;
+            _exitButtonBounds = RectangleF.Empty;
+        }
+
+        // --- Widget 1: Monsters ---
+        if (ShouldShowMonsterWidget(snap))
+        {
+            (float w, float h) = MonsterWidgetRenderer.Measure(snap.Monsters, _config.MonsterOptions, _config.MonsterWidget, _designMode);
+            if (w > 0f && h > 0f)
+            {
+                int cardCount = snap.Monsters.Count == 0 ? 1 : Math.Min(snap.Monsters.Count, 3);
+                float estY = Math.Clamp(_config.MonsterWidget.Y, 0f, Math.Max(0f, dipH - (h * _config.MonsterWidget.Scale)));
+                bool headerAbove = estY >= (MonsterWidgetRenderer.DesignHeaderHeight * _config.MonsterWidget.Scale) + 2f;
+                float extraTop = (_designMode && headerAbove) ? MonsterWidgetRenderer.DesignHeaderHeight : 0f;
+                float extraBot = (_designMode && !headerAbove) ? MonsterWidgetRenderer.DesignHeaderHeight : 0f;
+
+                (float ox, float oy) = _layout.ComputeClampedOrigin(WidgetKind.Monsters, w, h, dipW, dipH, cardCount, extraTop, extraBot);
+                DrawWidgetTransformed(ctx, _config.MonsterWidget, ox, oy, w, h, _designMode, () =>
+                {
+                    MonsterWidgetRenderer.Draw(
+                        ctx,
+                        res,
+                        _localization,
+                        snap.Monsters,
+                        _config.MonsterOptions,
+                        _config.MonsterWidget,
+                        _designMode,
+                        _layout.HoveredKind == WidgetKind.Monsters || _layout.DraggingKind == WidgetKind.Monsters,
+                        _layout.GetActiveOrHoveredResizeEdge(WidgetKind.Monsters),
+                        headerAbove,
+                        _config.ShowDecimals
+                    );
+                });
+            }
+            else
+            {
+                _layout.ClearBounds(WidgetKind.Monsters);
+            }
+        }
+        else
+        {
+            _layout.ClearBounds(WidgetKind.Monsters);
+        }
+
+        // --- Widget 2: Damage / DPS ---
+        if (ShouldShowDamageWidget(snap))
+        {
+            (float w, float h) = DamageWidgetRenderer.Measure(snap.Damage, _config.DamageOptions, _config.DamageWidget, _designMode);
+            if (w > 0f && h > 0f)
+            {
+                float estY = Math.Clamp(_config.DamageWidget.Y, 0f, Math.Max(0f, dipH - (h * _config.DamageWidget.Scale)));
+                bool headerAbove = estY >= (MonsterWidgetRenderer.DesignHeaderHeight * _config.DamageWidget.Scale) + 2f;
+                float extraTop = (_designMode && headerAbove) ? MonsterWidgetRenderer.DesignHeaderHeight : 0f;
+                float extraBot = (_designMode && !headerAbove) ? MonsterWidgetRenderer.DesignHeaderHeight : 0f;
+
+                (float ox, float oy) = _layout.ComputeClampedOrigin(WidgetKind.Damage, w, h, dipW, dipH, 1, extraTop, extraBot);
+                DrawWidgetTransformed(ctx, _config.DamageWidget, ox, oy, w, h, _designMode, () =>
+                {
+                    DamageWidgetRenderer.Draw(
+                        ctx,
+                        res,
+                        _localization,
+                        snap.Damage,
+                        _config.DamageOptions,
+                        _config.DamageWidget,
+                        _designMode,
+                        _layout.HoveredKind == WidgetKind.Damage || _layout.DraggingKind == WidgetKind.Damage,
+                        _layout.GetActiveOrHoveredResizeEdge(WidgetKind.Damage),
+                        headerAbove,
+                        _config.ShowDecimals
+                    );
+                });
+            }
+            else
+            {
+                _layout.ClearBounds(WidgetKind.Damage);
+            }
+        }
+        else
+        {
+            _layout.ClearBounds(WidgetKind.Damage);
+        }
+
+        // --- Design-Mode Interactive Settings Panel (rendered on top of widgets only while editing) ---
+        if (_designMode)
+        {
+            _settingsPanel.Draw(ctx, res, dipW, dipH, uiAnchor);
+        }
+
+        // --- Hypercurtido Arkveld Creator Easter Egg (Enriqu32001) ---
+        if (_arkveldEasterEgg.IsActive)
+        {
+            _arkveldEasterEgg.Draw(ctx, res, _localization, dipW, dipH, uiAnchor);
+        }
+    }
+
+    private static void DrawWidgetTransformed(
+        ID2D1DeviceContext ctx,
+        WidgetPlacement placement,
+        float originX,
+        float originY,
+        float unscaledW,
+        float unscaledH,
+        bool designMode,
+        Action draw)
+    {
+        Matrix3x2 prevTransform = ctx.Transform;
+        ctx.Transform = Matrix3x2.CreateScale(placement.Scale) * Matrix3x2.CreateTranslation(originX, originY);
+
+        bool useLayer = placement.Opacity < 0.995f;
+        if (useLayer)
+        {
+            float padV = designMode ? MonsterWidgetRenderer.DesignHeaderHeight + 6f : 4f;
+            var layerParams = new LayerParameters
+            {
+                ContentBounds = new Vortice.RawRectF(-6f, -padV, unscaledW + 6f, unscaledH + padV),
+                GeometricMask = null,
+                MaskAntialiasMode = AntialiasMode.PerPrimitive,
+                MaskTransform = Matrix3x2.Identity,
+                Opacity = placement.Opacity,
+                OpacityBrush = null,
+                LayerOptions = LayerOptions.None
+            };
+            ctx.PushLayer(layerParams, null);
+        }
+
+        draw();
+
+        if (useLayer)
+            ctx.PopLayer();
+
+        ctx.Transform = prevTransform;
+    }
+
+    private (float dipX, float dipY) PixelToDip(int px, int py)
+    {
+        float dpi = _surface?.Dpi ?? 96f;
+        float scale = 96f / dpi;
+        return (px * scale, py * scale);
+    }
+
+    private nint WndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
+    {
+        switch (msg)
+        {
+            case Win32.WM_ERASEBKGND:
+                return 1;
+
+            case Win32.WM_OVERLAY_DIRTY:
+                UpdateVisibilityAndBounds();
+                ScheduleRender();
+                return 0;
+
+            case Win32.WM_GAME_BOUNDS_CHANGED:
+            case Win32.WM_DISPLAYCHANGE:
+                UpdateVisibilityAndBounds();
+                if (_isVisible && _isDirty)
+                    ScheduleRender();
+                return 0;
+
+            case Win32.WM_DPICHANGED:
+                {
+                    if (!string.Equals(_config.DisplayTarget, LiteConfig.DisplayTargetAllMonitors, StringComparison.OrdinalIgnoreCase))
+                    {
+                        uint newDpi = (uint)(wParam.ToUInt64() & 0xFFFF);
+                        _surface?.Resize(_currentBounds.Width, _currentBounds.Height, newDpi == 0 ? 96f : newDpi);
+                        RenderNow();
+                    }
+                    return 0;
+                }
+
+            case Win32.WM_SETCURSOR when _designMode && (lParam.ToInt64() & 0xFFFF) == Win32.HTCLIENT:
+                {
+                    UpdateDesignCursor();
+                    return 1;
+                }
+
+            case Win32.WM_TIMER:
+                if (wParam == RenderThrottleTimerId)
+                {
+                    RenderNow();
+                    return 0;
+                }
+                if (wParam == BoundsSyncTimerId)
+                {
+                    UpdateVisibilityAndBounds();
+                    return 0;
+                }
+                break;
+
+            case Win32.WM_HOTKEY:
+                {
+                    int id = (int)wParam.ToUInt64();
+                    if (id == HotkeyDesignModeId)
+                        ToggleDesignMode();
+                    else if (id == HotkeyToggleOverlayId)
+                        ToggleOverlayEnabled();
+                    else if (id == HotkeyEscapeDesignId && _designMode)
+                        SetDesignMode(false);
+                    return 0;
+                }
+
+            case Win32.WM_TRAYICON:
+                TrayMessageReceived?.Invoke((uint)lParam.ToInt64(), hWnd);
+                return 0;
+
+            case Win32.WM_COMMAND:
+                MenuCommandReceived?.Invoke((int)(wParam.ToUInt64() & 0xFFFF));
+                return 0;
+
+            case Win32.WM_KEYDOWN when _designMode:
+            case Win32.WM_SYSKEYDOWN when _designMode:
+                {
+                    uint vk = (uint)wParam.ToUInt64();
+                    if (vk == Win32.VK_ESCAPE)
+                    {
+                        SetDesignMode(false);
+                        return 0;
+                    }
+
+                    // Keyboard alternatives to mouse wheel in Design Mode:
+                    // +/- scales hovered/selected widget; Ctrl + +/- adjusts opacity; Arrow keys nudge position!
+                    WidgetKind target = _layout.HoveredKind != WidgetKind.None
+                        ? _layout.HoveredKind
+                        : _layout.SelectedKind;
+
+                    bool ctrl = Win32.IsCtrlPressed();
+                    float stepPx = Win32.IsShiftPressed() ? 1f : 4f;
+                    float dipW = _surface?.DipWidth ?? 1920f;
+                    float dipH = _surface?.DipHeight ?? 1080f;
+                    bool modified = false;
+
+                    if (vk is Win32.VK_ADD or Win32.VK_OEM_PLUS)
+                    {
+                        if (!ctrl && _settingsPanel.IsHovered)
+                        {
+                            _settingsPanel.AdjustScale(+0.05f, dipW, dipH);
+                            modified = true;
+                        }
+                        else
+                        {
+                            if (ctrl) _layout.AdjustOpacity(target, +0.05f);
+                            else _layout.AdjustScale(target, +0.05f);
+                            modified = true;
+                        }
+                    }
+                    else if (vk is Win32.VK_SUBTRACT or Win32.VK_OEM_MINUS)
+                    {
+                        if (!ctrl && _settingsPanel.IsHovered)
+                        {
+                            _settingsPanel.AdjustScale(-0.05f, dipW, dipH);
+                            modified = true;
+                        }
+                        else
+                        {
+                            if (ctrl) _layout.AdjustOpacity(target, -0.05f);
+                            else _layout.AdjustScale(target, -0.05f);
+                            modified = true;
+                        }
+                    }
+                    else if (vk == Win32.VK_LEFT)
+                        modified = _layout.Nudge(target, -stepPx, 0f, dipW, dipH);
+                    else if (vk == Win32.VK_RIGHT)
+                        modified = _layout.Nudge(target, +stepPx, 0f, dipW, dipH);
+                    else if (vk == Win32.VK_UP)
+                        modified = _layout.Nudge(target, 0f, -stepPx, dipW, dipH);
+                    else if (vk == Win32.VK_DOWN)
+                        modified = _layout.Nudge(target, 0f, +stepPx, dipW, dipH);
+
+                    if (modified)
+                    {
+                        _config.Save();
+                        RenderNow();
+                    }
+
+                    // Eat all keyboard inputs while in Design Mode so nothing touches the game
+                    return 0;
+                }
+
+            case Win32.WM_KEYUP when _designMode:
+            case Win32.WM_CHAR when _designMode:
+                return 0;
+
+            case Win32.WM_LBUTTONDOWN when _designMode:
+                {
+                    if (Win32.GetForegroundWindow() != hWnd)
+                        Win32.ForceForegroundWindow(hWnd);
+
+                    (float dx, float dy) = PixelToDip(Win32.GetXParam(lParam), Win32.GetYParam(lParam));
+                    float dipW = _surface?.DipWidth ?? 1920f;
+                    float dipH = _surface?.DipHeight ?? 1080f;
+
+                    if (_exitButtonBounds.Contains(dx, dy))
+                    {
+                        SetDesignMode(false);
+                        return 0;
+                    }
+
+                    if (_configButtonBounds.Contains(dx, dy))
+                    {
+                        _settingsPanel.IsOpen = !_settingsPanel.IsOpen;
+                        RenderNow();
+                        return 0;
+                    }
+
+                    if (_settingsPanel.OnPointerDown(dx, dy, dipW, dipH))
+                    {
+                        if (_settingsPanel.IsDragging)
+                        {
+                            Win32.SetCapture(hWnd);
+                            Win32.SetCursor(Win32.LoadCursorW(IntPtr.Zero, Win32.IDC_SIZEALL));
+                        }
+                        RenderNow();
+                        return 0;
+                    }
+
+                    if (_layout.OnPointerDown(dx, dy))
+                    {
+                        Win32.SetCapture(hWnd);
+                        UpdateDesignCursor();
+                        RenderNow();
+                    }
+                    // Empty backdrop clicks are intentionally swallowed in Design Mode to protect the game underneath
+                    return 0;
+                }
+
+            case Win32.WM_RBUTTONUP when _designMode:
+                {
+                    (float dx, float dy) = PixelToDip(Win32.GetXParam(lParam), Win32.GetYParam(lParam));
+                    if (_settingsPanel.ContainsPoint(dx, dy))
+                        return 0;
+
+                    // Convenient quick-exit from Design Mode on right-click outside the settings panel
+                    SetDesignMode(false);
+                    return 0;
+                }
+
+            case Win32.WM_MOUSEMOVE when _designMode:
+                {
+                    (float dx, float dy) = PixelToDip(Win32.GetXParam(lParam), Win32.GetYParam(lParam));
+                    float dipW = _surface?.DipWidth ?? 1920f;
+                    float dipH = _surface?.DipHeight ?? 1080f;
+
+                    bool exitHover = _exitButtonBounds.Contains(dx, dy);
+                    bool cfgHover = _configButtonBounds.Contains(dx, dy);
+                    bool bannerHoverChanged = exitHover != _exitButtonHovered || cfgHover != _configButtonHovered;
+                    _exitButtonHovered = exitHover;
+                    _configButtonHovered = cfgHover;
+
+                    bool panelChanged = _settingsPanel.OnPointerMove(dx, dy, dipW, dipH);
+                    if (_settingsPanel.IsDragging)
+                    {
+                        ScheduleRender();
+                        return 0;
+                    }
+
+                    bool overPanel = _settingsPanel.ContainsPoint(dx, dy);
+                    bool layoutChanged = overPanel
+                        ? _layout.OnPointerMove(-10000f, -10000f, dipW, dipH)
+                        : _layout.OnPointerMove(dx, dy, dipW, dipH);
+
+                    UpdateDesignCursor();
+
+                    if (layoutChanged || panelChanged || bannerHoverChanged)
+                    {
+                        if (_layout.DraggingKind != WidgetKind.None)
+                            ScheduleRender();
+                        else
+                            RenderNow();
+                    }
+                    return 0;
+                }
+
+            case Win32.WM_LBUTTONUP when _designMode:
+                {
+                    bool endedPanelDrag = _settingsPanel.OnPointerUp();
+                    bool endedWidgetDrag = _layout.OnPointerUp();
+                    if (endedPanelDrag || endedWidgetDrag)
+                    {
+                        Win32.ReleaseCapture();
+                        if (endedWidgetDrag)
+                            _config.Save();
+                        RenderNow();
+                    }
+                    return 0;
+                }
+
+            case Win32.WM_MOUSEWHEEL when _designMode:
+                {
+                    int sx = Win32.GetXParam(lParam) - _currentBounds.Left;
+                    int sy = Win32.GetYParam(lParam) - _currentBounds.Top;
+                    (float dx, float dy) = PixelToDip(sx, sy);
+                    int delta = Win32.GetWheelDelta(wParam);
+                    float dipW = _surface?.DipWidth ?? 1920f;
+                    float dipH = _surface?.DipHeight ?? 1080f;
+
+                    if (_settingsPanel.OnMouseWheel(dx, dy, delta, dipW, dipH))
+                    {
+                        _config.Save();
+                        RenderNow();
+                        return 0;
+                    }
+
+                    if (_layout.OnMouseWheel(dx, dy, delta, Win32.IsCtrlPressed()))
+                    {
+                        _config.Save();
+                        RenderNow();
+                    }
+                    return 0;
+                }
+
+            case Win32.WM_APP_EXIT:
+            case Win32.WM_CLOSE:
+                Win32.DestroyWindow(hWnd);
+                return 0;
+
+            case Win32.WM_DESTROY:
+                Win32.PostQuitMessage(0);
+                return 0;
+        }
+
+        return Win32.DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    private void UpdateDesignCursor()
+    {
+        nint cursorId = Win32.IDC_ARROW;
+
+        if (_settingsPanel.IsDragging)
+        {
+            cursorId = Win32.IDC_SIZEALL;
+        }
+        else if (_layout.DraggingKind != WidgetKind.None)
+        {
+            cursorId = _layout.DragMode is WidgetDragMode.ResizeLeft or WidgetDragMode.ResizeRight
+                ? Win32.IDC_SIZEWE
+                : Win32.IDC_SIZEALL;
+        }
+        else if (_layout.HoveredKind != WidgetKind.None)
+        {
+            cursorId = _layout.HoveredMode is WidgetDragMode.ResizeLeft or WidgetDragMode.ResizeRight
+                ? Win32.IDC_SIZEWE
+                : Win32.IDC_ARROW;
+        }
+
+        Win32.SetCursor(Win32.LoadCursorW(IntPtr.Zero, cursorId));
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+
+        _disposed = true;
+
+        if (_foregroundHook != IntPtr.Zero) Win32.UnhookWinEvent(_foregroundHook);
+        if (_locationHook != IntPtr.Zero) Win32.UnhookWinEvent(_locationHook);
+        if (_minimizeHook != IntPtr.Zero) Win32.UnhookWinEvent(_minimizeHook);
+
+        if (_hwnd != IntPtr.Zero)
+        {
+            Win32.KillTimer(_hwnd, RenderThrottleTimerId);
+            Win32.KillTimer(_hwnd, BoundsSyncTimerId);
+            Win32.UnregisterHotKey(_hwnd, HotkeyDesignModeId);
+            Win32.UnregisterHotKey(_hwnd, HotkeyToggleOverlayId);
+            Win32.UnregisterHotKey(_hwnd, HotkeyEscapeDesignId);
+        }
+
+        _surface?.Dispose();
+        _surface = null;
+
+        if (_hwnd != IntPtr.Zero && Win32.IsWindow(_hwnd))
+            Win32.DestroyWindow(_hwnd);
+
+        _hwnd = IntPtr.Zero;
+    }
+}

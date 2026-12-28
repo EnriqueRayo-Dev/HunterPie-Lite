@@ -44,6 +44,10 @@ public sealed class MHWildsGame : CommonGame
     public override IAbnormalityCategorizationService AbnormalityCategorizationService => throw new NotImplementedException();
 
     private readonly Dictionary<nint, MHWildsMonster> _monsters = new(3);
+    private readonly HashSet<nint> _seenMonsterAddresses = new(128);
+    private readonly HashSet<nint> _rejectedMonsterAddresses = new(128);
+    private readonly List<nint> _monstersToDespawn = new(4);
+    private long _lastRejectedClearMs;
     public override IReadOnlyCollection<IMonster> Monsters => _monsters.Values;
 
     public override IChat? Chat => null;
@@ -134,6 +138,7 @@ public sealed class MHWildsGame : CommonGame
             _stopwatch.Restart();
             _timeElapsed = 0;
             _monsterTargetKeyManager.ClearMonsters();
+            _rejectedMonsterAddresses.Clear();
         };
     }
 
@@ -159,38 +164,69 @@ public sealed class MHWildsGame : CommonGame
             address: monsterArrayPointer,
             count: 700
         );
-        nint[] validMonsters = monsters.Where(it => !it.IsNullPointer())
-            .ToArray();
 
-        IAsyncEnumerable<(
-            nint address,
-            int magic,
-            MHWildsMonsterBasicData data
-        )> monstersToCreate = validMonsters.Where(it => !_monsters.ContainsKey(it))
-            .Select(async it => (
-                address: it,
-                magic: (int)await Memory.ReadPtrAsync(
-                    address: it,
-                    offsets: AddressMap.GetOffsets("Monster::Magic")
-                ),
-                data: await Memory.DerefPtrAsync<MHWildsMonsterBasicData>(
-                    address: it,
-                    offsets: AddressMap.GetOffsets("Monster::BasicData")
-                )
-            )).ToAsyncEnumerable();
-
-        await foreach ((nint address, int magic, MHWildsMonsterBasicData data) monster in monstersToCreate)
+        long nowMs = Environment.TickCount64;
+        if (nowMs - _lastRejectedClearMs >= 3000)
         {
-            // 0x6D0045 are just the UTF-16 bytes for "Em", every monster asset starts with Em
-            if (monster is not { magic: 0x6D0045, data.IsEnabled: 1, data.Category: 0 })
-                continue;
-
-            HandleMonsterSpawn(monster.address, monster.data);
+            _rejectedMonsterAddresses.Clear();
+            _lastRejectedClearMs = nowMs;
         }
 
-        IEnumerable<nint> monstersToDestroy = _monsters.Keys.Where(it => !validMonsters.Contains(it));
+        _seenMonsterAddresses.Clear();
 
-        monstersToDestroy.ForEach(HandleMonsterDespawn);
+        for (int i = 0; i < monsters.Length; i++)
+        {
+            nint address = monsters[i];
+            if (address.IsNullPointer())
+                continue;
+
+            _seenMonsterAddresses.Add(address);
+
+            if (_monsters.ContainsKey(address) || _rejectedMonsterAddresses.Contains(address))
+                continue;
+
+            int magic = (int)await Memory.ReadPtrAsync(
+                address: address,
+                offsets: AddressMap.GetOffsets("Monster::Magic")
+            );
+
+            // 0x6D0045 are just the UTF-16 bytes for "Em", every monster asset starts with Em.
+            // Never reject magic == 0 because newly spawned quest monsters briefly read 0 while initializing.
+            if (magic != 0x6D0045)
+            {
+                if (magic != 0)
+                    _rejectedMonsterAddresses.Add(address);
+                continue;
+            }
+
+            MHWildsMonsterBasicData data = await Memory.DerefPtrAsync<MHWildsMonsterBasicData>(
+                address: address,
+                offsets: AddressMap.GetOffsets("Monster::BasicData")
+            );
+
+            if (data is not { IsEnabled: 1, Category: 0 })
+            {
+                // Only reject confirmed enabled non-large entities (small monsters / endemic life)
+                if (data.IsEnabled == 1 && data.Category != 0)
+                    _rejectedMonsterAddresses.Add(address);
+                continue;
+            }
+
+            HandleMonsterSpawn(address, data);
+        }
+
+        if (_rejectedMonsterAddresses.Count > 0)
+            _rejectedMonsterAddresses.RemoveWhere(addr => !_seenMonsterAddresses.Contains(addr));
+
+        _monstersToDespawn.Clear();
+        foreach (nint existingAddress in _monsters.Keys)
+        {
+            if (!_seenMonsterAddresses.Contains(existingAddress))
+                _monstersToDespawn.Add(existingAddress);
+        }
+
+        for (int i = 0; i < _monstersToDespawn.Count; i++)
+            HandleMonsterDespawn(_monstersToDespawn[i]);
     }
 
     [ScannableMethod]
@@ -262,7 +298,8 @@ public sealed class MHWildsGame : CommonGame
 
             _quest.Dispose();
             _quest = null;
-            _monsterTargetKeyManager.ClearQuestTargets();
+            _monsterTargetKeyManager.MarkQuestTargetsCompletedAndClear();
+            _rejectedMonsterAddresses.Clear();
             _logger.Debug("Quest finished");
             return;
         }
@@ -304,6 +341,7 @@ public sealed class MHWildsGame : CommonGame
             _monsterTargetKeyManager.SetQuestTargets(targetKeys);
 
             _monsterTargetKeyManager.ClearMonsters();
+            _rejectedMonsterAddresses.Clear();
             await _player.GetPartyAsync();
 
             this.Dispatch(

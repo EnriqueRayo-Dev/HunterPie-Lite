@@ -5,6 +5,9 @@ namespace HunterPie.Platforms.Windows.Api.Kernel;
 internal static class Kernel32
 {
 
+    public const int PROCESS_VM_READ = 0x0010;
+    public const int PROCESS_QUERY_INFORMATION = 0x0400;
+    public const int PROCESS_READ_ONLY_ACCESS = PROCESS_VM_READ | PROCESS_QUERY_INFORMATION;
     public const int PROCESS_ALL_ACCESS = 0x001F0FFF;
 
     [Flags]
@@ -91,6 +94,15 @@ internal static class Kernel32
         IntPtr lpBuffer,
         int dwSize,
         out int lpNumberOfBytesRead
+    );
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern unsafe bool ReadProcessMemory(
+        IntPtr hProcess,
+        IntPtr lpBaseAddress,
+        void* lpBuffer,
+        nuint dwSize,
+        out nuint lpNumberOfBytesRead
     );
 
     [DllImport("kernel32.dll", SetLastError = true)]

@@ -103,6 +103,15 @@ public sealed class MHWildsMonsterPart : CommonPart, IUpdatable<UpdatePartData>
         }
     }
 
+    internal int MaxBreaks { get; private set; }
+    internal int SeverBreaks { get; private set; }
+    internal bool IsFullyBroken => Type switch
+    {
+        PartType.Breakable => MaxBreaks > 0 && Count >= MaxBreaks,
+        PartType.Severable => (MaxBreaks > 0 && SeverBreaks >= MaxBreaks) || (MaxSever > 0.5f && Sever <= 0.1f && SeverBreaks > 0),
+        _ => false
+    };
+
     public MHWildsMonsterPart(MonsterPartDefinition definition) : base(definition)
     {
         Id = definition.String;
@@ -111,6 +120,9 @@ public sealed class MHWildsMonsterPart : CommonPart, IUpdatable<UpdatePartData>
 
     public void Update(UpdatePartData data)
     {
+        MaxBreaks = data.MaxBreaks;
+        SeverBreaks = data.Breaks;
+
         Type = data switch
         {
             { IsSeverable: true } => PartType.Severable,
@@ -121,15 +133,17 @@ public sealed class MHWildsMonsterPart : CommonPart, IUpdatable<UpdatePartData>
         int normalizedBreakMultiplier = Math.Max(0, data.BreakMultiplier - 1 - data.HealthResetCount);
         if (data.IsSeverable)
         {
-            MaxSever = data.MaxHealth * (data.BreakMultiplier * data.MaxBreaks);
-            Sever = (data.MaxHealth * normalizedBreakMultiplier) + data.Health;
+            MaxSever = data.MaxHealth * Math.Max(1, data.BreakMultiplier * Math.Max(1, data.MaxBreaks));
+            Sever = data.MaxBreaks > 0 && data.Breaks >= data.MaxBreaks
+                ? 0f
+                : (data.MaxHealth * normalizedBreakMultiplier) + data.Health;
         }
 
         if (data.IsBreakable)
         {
             Count = data.Breaks;
-            MaxHealth = data.MaxHealth * data.BreakMultiplier;
-            Health = data.Breaks >= data.MaxBreaks
+            MaxHealth = data.MaxHealth * Math.Max(1, data.BreakMultiplier);
+            Health = data.MaxBreaks > 0 && data.Breaks >= data.MaxBreaks
                 ? MaxHealth
                 : (data.MaxHealth * normalizedBreakMultiplier) + data.Health;
         }
