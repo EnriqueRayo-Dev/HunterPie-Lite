@@ -127,6 +127,10 @@ public sealed class SyncUiAndDemoTests
         Assert.AreEqual(98, esSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).HunterRank);
         Assert.AreEqual(64, esSnap.Damage.Members.First(m => m.Weapon == Weapon.ChargeBlade).HunterRank);
         Assert.AreEqual(0, esSnap.Damage.Members.First(m => m.IsNpc).HunterRank);
+        Assert.AreEqual(65, esSnap.Damage.Members.First(m => m.Slot == 0).Affinity);
+        Assert.AreEqual(100, esSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).Affinity);
+        Assert.AreEqual(-15, esSnap.Damage.Members.First(m => m.Weapon == Weapon.ChargeBlade).Affinity);
+        Assert.IsNull(esSnap.Damage.Members.First(m => m.IsNpc).Affinity);
     }
 
     [TestMethod]
@@ -163,7 +167,8 @@ public sealed class SyncUiAndDemoTests
             "TIP_SYNC_ADVANCED_T", "TIP_SYNC_ADVANCED_B",
             "TIP_SYNC_SIMPLE_T", "TIP_SYNC_SIMPLE_B",
             "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B", "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B",
-            "RANK_SHORT", "SETTINGS_SHOW_HR", "TIP_SHOW_HR_T", "TIP_SHOW_HR_B"
+            "RANK_SHORT", "SETTINGS_SHOW_HR", "TIP_SHOW_HR_T", "TIP_SHOW_HR_B",
+            "AFFINITY_SHORT", "SETTINGS_SHOW_AFFINITY", "TIP_SHOW_AFFINITY_T", "TIP_SHOW_AFFINITY_B"
         ];
 
         var repo = new LiteLocalizationRepository("es-mx.xml", GetLanguagesDir());
@@ -398,5 +403,80 @@ public sealed class SyncUiAndDemoTests
         Assert.AreEqual(215, snap.Damage.Members.First(m => m.Name == "Host").HunterRank);
         Assert.AreEqual(84, snap.Damage.Members.First(m => m.Name == "Client").HunterRank);
         Assert.AreEqual(0, snap.Damage.Members.First(m => m.IsNpc).HunterRank);
+    }
+
+    [TestMethod]
+    public void SyncProtocol_RoundTripsAffinity_PreservesZeroAndNegative_ClearsNpc_AndHandlesLegacyOmittedField()
+    {
+        var raw = new RawHuntSnapshot(
+            IsInHuntingZone: true,
+            IsInQuest: true,
+            QuestId: 393,
+            StageId: 4,
+            Monsters: [],
+            Party: new RawPartyState(
+                IsInQuest: true,
+                QuestId: 393,
+                StageId: 4,
+                CombatElapsedSec: 120f,
+                IsCombatFrozen: false,
+                QuestDeaths: 0,
+                QuestMaxDeaths: 3,
+                Members:
+                [
+                    new RawPartyMemberState("Pos", Weapon.Longsword, 4000, 0, false, true, 0f, 100f, HunterRank: 150, Affinity: 65),
+                    new RawPartyMemberState("Zero", Weapon.Greatsword, 3500, 1, false, false, 0f, 100f, HunterRank: 120, Affinity: 0),
+                    new RawPartyMemberState("Neg", Weapon.Hammer, 3000, 2, false, false, 0f, 100f, HunterRank: 90, Affinity: -15),
+                    new RawPartyMemberState("HighClamp", Weapon.Bow, 2500, 3, false, false, 0f, 100f, HunterRank: 80, Affinity: 999),
+                    new RawPartyMemberState("LowClamp", Weapon.Lance, 2000, 4, false, false, 0f, 100f, HunterRank: 70, Affinity: -500),
+                    new RawPartyMemberState("Olivia", Weapon.Hammer, 1500, 5, true, false, 0f, 100f, HunterRank: 100, Affinity: 50)
+                ]),
+            TimestampMs: 2000);
+
+        SyncWireEnvelope env = SyncProtocol.BuildStateEnvelopeWithinLimit(seq: 8, ts: 2000, raw);
+        byte[] bytes = SyncProtocol.Serialize(env);
+        string json = System.Text.Encoding.UTF8.GetString(bytes);
+        StringAssert.Contains(json, "\"aff\":0", "Zero affinity must be serialized explicitly so clients distinguish 0% from unavailable.");
+
+        Assert.IsTrue(SyncProtocol.TryDeserialize(bytes, out SyncWireEnvelope? decoded));
+        Assert.IsNotNull(decoded?.State);
+
+        RawHuntSnapshot roundTripped = SyncProtocol.FromDto(decoded.State, receivedAtMs: 2050);
+        Assert.AreEqual(65, roundTripped.Party.Members[0].Affinity);
+        Assert.AreEqual(0, roundTripped.Party.Members[1].Affinity);
+        Assert.AreEqual(-15, roundTripped.Party.Members[2].Affinity);
+        Assert.AreEqual(300, roundTripped.Party.Members[3].Affinity);
+        Assert.AreEqual(-100, roundTripped.Party.Members[4].Affinity);
+        Assert.IsNull(roundTripped.Party.Members[5].Affinity, "NPC affinity must be cleared to null.");
+
+        // Legacy v2.1.1 payload omitting "aff" must deserialize cleanly as null
+        const string legacyJson = """{"t":"state","seq":9,"ts":2100,"s":{"hz":true,"iq":true,"qid":393,"stg":4,"p":{"el":50,"mem":[{"n":"OldHost","w":1,"dmg":1000,"s":0,"hr":110}]}}}""";
+        byte[] legacyBytes = System.Text.Encoding.UTF8.GetBytes(legacyJson);
+        Assert.IsTrue(SyncProtocol.TryDeserialize(legacyBytes, out SyncWireEnvelope? legacyDecoded));
+        RawHuntSnapshot legacySnap = SyncProtocol.FromDto(legacyDecoded!.State!, receivedAtMs: 2150);
+        Assert.IsNull(legacySnap.Party.Members[0].Affinity);
+        Assert.AreEqual(110, legacySnap.Party.Members[0].HunterRank);
+
+        // Verify DamageWidgetOptions defaults and JSON round-trip for both toggles
+        var cfg = new LiteConfig();
+        Assert.IsTrue(cfg.DamageOptions.ShowHunterRank);
+        Assert.IsTrue(cfg.DamageOptions.ShowAffinity);
+
+        string tempPath = Path.Combine(Path.GetTempPath(), $"hplite_cfg_aff_{Guid.NewGuid():N}.json");
+        try
+        {
+            cfg.DamageOptions.ShowHunterRank = false;
+            cfg.DamageOptions.ShowAffinity = false;
+            cfg.Save(tempPath);
+
+            LiteConfig loaded = LiteConfig.Load(tempPath);
+            Assert.IsFalse(loaded.DamageOptions.ShowHunterRank);
+            Assert.IsFalse(loaded.DamageOptions.ShowAffinity);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
     }
 }

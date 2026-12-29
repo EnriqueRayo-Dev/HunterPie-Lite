@@ -1,6 +1,6 @@
 ﻿param(
     [string]$Configuration = "Release",
-    [string]$Version = "2.1.1",
+    [string]$Version = "2.1.2",
     [string]$RepoOwner = "EnriqueRayo-Dev",
     [string]$RepoName = "HunterPie-Lite",
     [string]$ReleaseNotes = "",

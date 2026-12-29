@@ -578,7 +578,8 @@ public sealed class SnapshotProjector
                 Slot: m.Slot,
                 IsMyself: isMyself,
                 IsNpc: m.IsNpc,
-                HunterRank: m.IsNpc ? 0 : Math.Max(0, m.HunterRank)
+                HunterRank: m.IsNpc ? 0 : Math.Max(0, m.HunterRank),
+                Affinity: m.IsNpc || !m.Affinity.HasValue ? null : Math.Clamp(m.Affinity.Value, -100, 300)
             ));
         }
 

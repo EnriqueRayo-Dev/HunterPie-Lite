@@ -444,7 +444,8 @@ internal static class SyncProtocol
                 IsQuestLeader = mem.IsQuestLeader,
                 FirstHitOffsetSec = Round1(mem.FirstHitOffsetSec),
                 ActiveCombatSec = Round1(mem.ActiveCombatSec),
-                HunterRank = mem.IsNpc ? 0 : Math.Clamp(mem.HunterRank, 0, 9999)
+                HunterRank = mem.IsNpc ? 0 : Math.Clamp(mem.HunterRank, 0, 9999),
+                Affinity = mem.IsNpc || !mem.Affinity.HasValue ? null : Math.Clamp(mem.Affinity.Value, -100, 300)
             });
         }
 
@@ -608,7 +609,8 @@ internal static class SyncProtocol
                     IsQuestLeader: mem.IsQuestLeader,
                     FirstHitOffsetSec: SanitizeNonNegative(mem.FirstHitOffsetSec, 86_400f),
                     ActiveCombatSec: SanitizeNonNegative(mem.ActiveCombatSec, 86_400f),
-                    HunterRank: mem.IsNpc ? 0 : Math.Clamp(mem.HunterRank, 0, 9999)
+                    HunterRank: mem.IsNpc ? 0 : Math.Clamp(mem.HunterRank, 0, 9999),
+                    Affinity: mem.IsNpc || !mem.Affinity.HasValue ? null : Math.Clamp(mem.Affinity.Value, -100, 300)
                 ));
             }
         }
@@ -762,6 +764,7 @@ internal sealed class SyncPartyMemberDto
     [JsonPropertyName("fho")] public float FirstHitOffsetSec { get; set; }
     [JsonPropertyName("act")] public float ActiveCombatSec { get; set; }
     [JsonPropertyName("hr")] public int HunterRank { get; set; }
+    [JsonPropertyName("aff")] public int? Affinity { get; set; }
 }
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault)]

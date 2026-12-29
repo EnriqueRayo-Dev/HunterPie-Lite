@@ -1965,6 +1965,13 @@ public sealed class DesignSettingsPanel
         }, "TIP_SHOW_HR_T", "TIP_SHOW_HR_B");
         cy += RowH;
 
+        DrawToggleRow(ctx, res, x, cy, w, "D_AFF", _loc.UiText("SETTINGS_SHOW_AFFINITY"), _config.DamageOptions.ShowAffinity, () =>
+        {
+            _config.DamageOptions.ShowAffinity = !_config.DamageOptions.ShowAffinity;
+            _config.Save();
+        }, "TIP_SHOW_AFFINITY_T", "TIP_SHOW_AFFINITY_B");
+        cy += RowH;
+
         DrawToggleRow(ctx, res, x, cy, w, "D_DPS", _loc.UiText("SETTINGS_SHOW_DPS"), _config.DamageOptions.ShowDps, () =>
         {
             _config.DamageOptions.ShowDps = !_config.DamageOptions.ShowDps;

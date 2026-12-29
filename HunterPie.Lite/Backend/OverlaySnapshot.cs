@@ -124,7 +124,8 @@ public sealed record PartyMemberSnapshot(
     int Slot,
     bool IsMyself,
     bool IsNpc,
-    int HunterRank = 0);
+    int HunterRank = 0,
+    int? Affinity = null);
 
 public sealed record DamageSnapshot(
     int TotalDamage,

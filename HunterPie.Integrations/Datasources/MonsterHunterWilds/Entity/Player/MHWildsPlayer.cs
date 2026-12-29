@@ -53,6 +53,8 @@ public sealed class MHWildsPlayer(
     private const int MAX_DAMAGE_HISTORY_SIZE = 100;
     /// <summary>When true (set by HunterPie.Lite), skips per-member affinity/raw/elemental decryptions unused by Lite widgets.</summary>
     internal static bool SkipPartyMemberStatusReads { get; set; }
+    /// <summary>When true (set by HunterPie.Lite), reads only CurrentCriticalRate (Affinity) per party member, skipping unused raw/elemental attack reads.</summary>
+    internal static bool ReadPartyMemberAffinityOnly { get; set; }
     private static readonly Lazy<AbnormalityDefinition[]> ConsumableDefinitions = new(static () =>
         AbnormalityRepository.FindAllAbnormalitiesBy(
             game: GameType.Wilds,
@@ -374,8 +376,10 @@ public sealed class MHWildsPlayer(
                         offsets: AddressMap.GetOffsets("Network::Party::Member::HunterRank")
                     ),
                 Status = SkipPartyMemberStatusReads
-                    ? new UpdatePlayerStatus { Affinity = 0, RawDamage = 0, ElementalDamage = 0 }
-                    : await GetPlayerStatusAsync(playerBase.BasePointer),
+                    ? new UpdatePlayerStatus { Affinity = double.NaN, RawDamage = 0, ElementalDamage = 0 }
+                    : (ReadPartyMemberAffinityOnly
+                        ? await GetPlayerAffinityOnlyAsync(playerBase.BasePointer)
+                        : await GetPlayerStatusAsync(playerBase.BasePointer)),
             };
 
             membersData[i] = data;
@@ -415,6 +419,30 @@ public sealed class MHWildsPlayer(
             Affinity = await _cryptoService.DecryptFloatAsync(encryptedCritRate),
             RawDamage = await _cryptoService.DecryptFloatAsync(encryptedRawDamage),
             ElementalDamage = Math.Round(await _cryptoService.DecryptFloatAsync(encryptedElementalDamage) * 10),
+        };
+    }
+
+    private async Task<UpdatePlayerStatus> GetPlayerAffinityOnlyAsync(nint address)
+    {
+        MHWildsAffinityStatus affinityContext = await Memory.DerefPtrAsync<MHWildsAffinityStatus>(
+            address: address,
+            offsets: AddressMap.GetOffsets("Player::Status::Affinity")
+        );
+
+        if (affinityContext.CurrentCriticalRate.Address.IsNullPointer())
+            return new UpdatePlayerStatus { Affinity = double.NaN, RawDamage = 0, ElementalDamage = 0 };
+
+        MHWildsEncryptedFloat encryptedCritRate = await affinityContext.CurrentCriticalRate.Deref(Memory);
+        float rawAffinity = await _cryptoService.DecryptFloatAsync(encryptedCritRate);
+        double sanitized = float.IsFinite(rawAffinity) && rawAffinity >= -100f && rawAffinity <= 300f
+            ? Math.Round(rawAffinity)
+            : double.NaN;
+
+        return new UpdatePlayerStatus
+        {
+            Affinity = sanitized,
+            RawDamage = 0,
+            ElementalDamage = 0,
         };
     }
 

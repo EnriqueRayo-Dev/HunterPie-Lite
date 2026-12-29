@@ -153,12 +153,12 @@ public static class DamageWidgetRenderer
             loc.IsSpanish ? "Cazador 1" : "Hunter 1",
             Core.Game.Enums.Weapon.Longsword,
             loc.LocalizeWeapon(Core.Game.Enums.Weapon.Longsword),
-            42650, 131.6f, 0.58f, 0, true, false, HunterRank: 142);
+            42650, 131.6f, 0.58f, 0, true, false, HunterRank: 142, Affinity: 65);
         var sample2 = new PartyMemberSnapshot(
             loc.IsSpanish ? "Cazador 2" : "Hunter 2",
             Core.Game.Enums.Weapon.Bow,
             loc.LocalizeWeapon(Core.Game.Enums.Weapon.Bow),
-            30890, 95.3f, 0.42f, 1, false, false, HunterRank: 87);
+            30890, 95.3f, 0.42f, 1, false, false, HunterRank: 87, Affinity: 35);
         return new DamageSnapshot(73540, 324f, 0, 3, [sample1, sample2]);
     }
 
@@ -242,28 +242,76 @@ public static class DamageWidgetRenderer
             );
         }
 
-        // --- Line 2: Total Damage (left) | Real DPS/s (right) with thousands comma + optional decimal point ---
-        float halfW = (textW - 8f) * 0.5f;
+        // --- Line 2: Total Damage (left) | [AF/AFF % pill] | Real DPS/s (right) ---
+        bool showAff = options.ShowAffinity && !member.IsNpc && member.Affinity.HasValue;
         string dmgText = $"DMG  {member.Damage.ToString("#,##0", Inv)}";
-        ctx.DrawText(
-            dmgText,
-            res.SmallFont,
-            new Rect(textX, y + 17f, halfW, 14f),
-            res.TextSecondary,
-            DrawTextOptions.Clip
-        );
-
-        if (options.ShowDps)
+        if (showAff)
         {
-            string dpsFmt = showDecimals ? "#,##0.0" : "#,##0";
-            string dpsText = $"DPS  {member.Dps.ToString(dpsFmt, Inv)}/s";
+            const float affW = 56f;
+            const float affH = 14f;
+            float affY = y + 17f;
+
+            if (options.ShowDps)
+            {
+                float sideW = Math.Max(40f, (textW - affW - 8f) * 0.5f);
+                ctx.DrawText(
+                    dmgText,
+                    res.SmallFont,
+                    new Rect(textX, affY, sideW, affH),
+                    res.TextSecondary,
+                    DrawTextOptions.Clip
+                );
+
+                float affX = textX + ((textW - affW) * 0.5f);
+                DrawAffinityPill(ctx, res, loc, member.Affinity!.Value, affX, affY, affW, affH);
+
+                string dpsFmt = showDecimals ? "#,##0.0" : "#,##0";
+                string dpsText = $"DPS  {member.Dps.ToString(dpsFmt, Inv)}/s";
+                ctx.DrawText(
+                    dpsText,
+                    res.SmallRightFont,
+                    new Rect(textX + textW - sideW, affY, sideW, affH),
+                    res.TextPrimary,
+                    DrawTextOptions.Clip
+                );
+            }
+            else
+            {
+                ctx.DrawText(
+                    dmgText,
+                    res.SmallFont,
+                    new Rect(textX, affY, Math.Max(40f, textW - affW - 6f), affH),
+                    res.TextSecondary,
+                    DrawTextOptions.Clip
+                );
+
+                float affX = textX + textW - affW;
+                DrawAffinityPill(ctx, res, loc, member.Affinity!.Value, affX, affY, affW, affH);
+            }
+        }
+        else
+        {
+            float halfW = (textW - 8f) * 0.5f;
             ctx.DrawText(
-                dpsText,
-                res.SmallRightFont,
-                new Rect(textX + halfW + 8f, y + 17f, halfW, 14f),
-                res.TextPrimary,
+                dmgText,
+                res.SmallFont,
+                new Rect(textX, y + 17f, halfW, 14f),
+                res.TextSecondary,
                 DrawTextOptions.Clip
             );
+
+            if (options.ShowDps)
+            {
+                string dpsFmt = showDecimals ? "#,##0.0" : "#,##0";
+                string dpsText = $"DPS  {member.Dps.ToString(dpsFmt, Inv)}/s";
+                ctx.DrawText(
+                    dpsText,
+                    res.SmallRightFont,
+                    new Rect(textX + halfW + 8f, y + 17f, halfW, 14f),
+                    res.TextPrimary,
+                    DrawTextOptions.Clip
+                );
+            }
         }
 
         // --- Progress Bar ---
@@ -277,5 +325,35 @@ public static class DamageWidgetRenderer
             float fillW = Math.Max(4f, innerW * barRatio);
             ctx.FillRoundedRectangle(new RoundedRectangle(new RectangleF(Padding, barY, fillW, barH), 3f, 3f), slotBrush);
         }
+    }
+
+    private static void DrawAffinityPill(
+        ID2D1DeviceContext ctx,
+        RenderResources res,
+        LiteLocalizationRepository loc,
+        int affinity,
+        float x,
+        float y,
+        float w,
+        float h)
+    {
+        (ID2D1SolidColorBrush borderBrush, ID2D1SolidColorBrush textBrush) = affinity switch
+        {
+            < 0 => (res.HealthRed, res.HealthRed),
+            >= 100 => (res.CrownGold, res.CrownGold),
+            > 0 => (res.ArkveldViolet, res.ArkveldViolet),
+            _ => (res.SubBlockBorder, res.TextSecondary)
+        };
+
+        var affRect = new RoundedRectangle(new RectangleF(x, y, w, h), 3.5f, 3.5f);
+        ctx.FillRoundedRectangle(affRect, res.TrackBg);
+        ctx.DrawRoundedRectangle(affRect, borderBrush, 0.8f);
+        ctx.DrawText(
+            $"{loc.UiText("AFFINITY_SHORT")} {affinity}%",
+            res.BadgeFont,
+            new Rect(x, y, w, h),
+            textBrush,
+            DrawTextOptions.Clip
+        );
     }
 }

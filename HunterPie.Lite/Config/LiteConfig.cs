@@ -209,6 +209,7 @@ public sealed class DamageWidgetOptions
     public bool ShowWeapon { get; set; } = true;
     public bool ShowWeaponIcon { get; set; } = true;
     public bool ShowHunterRank { get; set; } = true;
+    public bool ShowAffinity { get; set; } = true;
     public bool ShowNpcMembers { get; set; } = true;
     public bool ShowOnlyDuringCombat { get; set; } = false;
 }

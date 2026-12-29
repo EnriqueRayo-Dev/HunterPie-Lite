@@ -66,7 +66,8 @@ public sealed record RawPartyMemberState(
     bool IsQuestLeader,
     float FirstHitOffsetSec,
     float ActiveCombatSec,
-    int HunterRank = 0);
+    int HunterRank = 0,
+    int? Affinity = null);
 
 /// <summary>
 /// Unlocalized raw party/quest combat state.

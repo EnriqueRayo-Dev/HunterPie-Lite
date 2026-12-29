@@ -114,7 +114,8 @@ public sealed class WildsBackendHost : IDisposable
         _projector = new SnapshotProjector(config, localization);
         _isDemoMode = startInDemoMode;
         _demoGenerator = new DemoDataGenerator(localization);
-        HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.SkipPartyMemberStatusReads = true;
+        HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.SkipPartyMemberStatusReads = false;
+        HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.ReadPartyMemberAffinityOnly = true;
 
         RegisterXmlMappers();
 
@@ -1129,7 +1130,8 @@ public sealed class WildsBackendHost : IDisposable
                 IsQuestLeader: m.Slot == 0 && !isNpc,
                 FirstHitOffsetSec: firstHitOffsetSec,
                 ActiveCombatSec: activeCombatSec,
-                HunterRank: hunterRank
+                HunterRank: hunterRank,
+                Affinity: ExtractMemberAffinity(m, isNpc)
             ));
         }
 
@@ -1154,6 +1156,18 @@ public sealed class WildsBackendHost : IDisposable
         return result;
     }
 
+    private static int? ExtractMemberAffinity(IPartyMember member, bool isNpc)
+    {
+        if (isNpc || member.Status is not { } status)
+            return null;
+
+        double val = status.Affinity;
+        if (!double.IsFinite(val) || val < -100.0 || val > 300.0)
+            return null;
+
+        return (int)Math.Round(val);
+    }
+
     private static RawPartyState BuildEmptyRawPartyState(
         List<IPartyMember> rawMembers,
         MHWildsGame game,
@@ -1176,7 +1190,8 @@ public sealed class WildsBackendHost : IDisposable
                 IsQuestLeader: m.Slot == 0 && !isNpc,
                 FirstHitOffsetSec: 0f,
                 ActiveCombatSec: 1f,
-                HunterRank: hunterRank
+                HunterRank: hunterRank,
+                Affinity: ExtractMemberAffinity(m, isNpc)
             ));
         }
 
@@ -1252,6 +1267,8 @@ public sealed class WildsBackendHost : IDisposable
             hc.Add(m.Weapon);
             hc.Add(m.IsMyself);
             hc.Add(m.IsNpc);
+            hc.Add(m.HunterRank);
+            hc.Add(m.Affinity);
             hc.Add((int)(m.Dps * 10f));
         }
 
