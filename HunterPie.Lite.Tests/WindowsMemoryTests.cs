@@ -13,8 +13,11 @@ public sealed class WindowsMemoryTests
     {
         private readonly Dictionary<nint, byte[]> _pages = new();
         public int RawReadCalls { get; private set; }
+        public long FakeNowMs { get; set; } = 1000;
 
         public FakeWindowsMemory() : base(new IntPtr(1)) { }
+
+        protected override long GetTimestampMs() => FakeNowMs;
 
         public void MapPage(nint alignedPageAddr, byte[] data)
         {
@@ -118,6 +121,14 @@ public sealed class WindowsMemoryTests
         int updated = await mem.ReadAsync<int>(pageBase);
         Assert.AreEqual(9999, updated);
         Assert.AreEqual(2, mem.RawReadCalls);
+
+        // Advance past PageCacheTtlMs (20 ms) and verify TTL expiry refreshes data
+        BitConverter.TryWriteBytes(page.AsSpan(0, 4), 12345);
+        mem.FakeNowMs += 25;
+
+        int ttlRefreshed = await mem.ReadAsync<int>(pageBase);
+        Assert.AreEqual(12345, ttlRefreshed);
+        Assert.AreEqual(3, mem.RawReadCalls);
     }
 
     [TestMethod]

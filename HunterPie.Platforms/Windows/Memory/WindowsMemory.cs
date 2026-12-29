@@ -18,7 +18,7 @@ internal unsafe class WindowsMemory : IMemoryAsync
     internal const int PageSize = 4096;
     private const int PageSlotCount = 128; // 512 KB total fixed pool
     private const int PageSlotMask = PageSlotCount - 1;
-    private const long PageCacheTtlMs = 15;
+    private const long PageCacheTtlMs = 20;
     private const ulong MinValidAddress = 0x10000UL;
     private const int MaxStackAllocBytes = 2048;
 
@@ -263,6 +263,8 @@ internal unsafe class WindowsMemory : IMemoryAsync
         }
     }
 
+    protected virtual long GetTimestampMs() => Environment.TickCount64;
+
     protected virtual bool ReadRaw(IntPtr address, Span<byte> destination, out int bytesRead)
     {
         if (_handle == IntPtr.Zero || destination.IsEmpty)
@@ -303,7 +305,7 @@ internal unsafe class WindowsMemory : IMemoryAsync
             int slotIndex = (int)(((ulong)pageAddr >> 12) & PageSlotMask);
             int poolOffset = slotIndex * PageSize;
             uint currentGen = Volatile.Read(ref _generation);
-            long nowMs = Environment.TickCount64;
+            long nowMs = GetTimestampMs();
 
             lock (_pageLock)
             {
