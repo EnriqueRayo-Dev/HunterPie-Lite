@@ -28,6 +28,7 @@ internal sealed class DirectWebSocketHub : IAsyncDisposable
         public string RoomId { get; } = roomId;
         public WebSocket Socket { get; } = socket;
         public SemaphoreSlim SendLock { get; } = new(1, 1);
+        public volatile bool IsWelcomed;
 
         public async Task SendBytesAsync(byte[] utf8, CancellationToken ct)
         {
@@ -63,8 +64,10 @@ internal sealed class DirectWebSocketHub : IAsyncDisposable
 
     private sealed class HubRoom(string roomId)
     {
+        public SemaphoreSlim ControlLock { get; } = new(1, 1);
         public object Lock { get; } = new();
         public string RoomId { get; } = roomId;
+        public bool IsRemoved { get; set; }
         public Dictionary<string, HubPeer> Peers { get; } = new(StringComparer.Ordinal);
         public string? HostPeerId { get; set; }
         public byte[]? LastStateBytes { get; set; }
@@ -347,7 +350,7 @@ internal sealed class DirectWebSocketHub : IAsyncDisposable
         {
             _activeSockets.TryRemove(connId, out _);
             if (joinedPeer is not null && joinedRoom is not null)
-                await HandlePeerDisconnectedAsync(joinedRoom, joinedPeer).ConfigureAwait(false);
+                await HandlePeerDisconnectedAsync(joinedRoom, joinedPeer, ct).ConfigureAwait(false);
 
             joinedPeer?.SendLock.Dispose();
             ws?.Dispose();
@@ -369,123 +372,174 @@ internal sealed class DirectWebSocketHub : IAsyncDisposable
         if (_requiredToken is not null && !ConstantTimeEquals(msg.Token, _requiredToken))
             return (false, null, null, "BAD_TOKEN", "Invalid room token.");
 
-        HubRoom room;
-        HubPeer peer;
-        byte[] welcomeBytes;
-        byte[]? cachedState;
-        byte[] roomUpdateBytes;
-        List<HubPeer> broadcastTargets;
-
-        lock (_roomsLock)
+        while (true)
         {
-            if (!_rooms.TryGetValue(roomId, out room!))
+            HubRoom room;
+            lock (_roomsLock)
             {
-                if (_rooms.Count >= MaxRooms)
-                    return (false, null, null, "HUB_FULL", "Maximum active rooms reached.");
+                if (!_rooms.TryGetValue(roomId, out room!))
+                {
+                    if (_rooms.Count >= MaxRooms)
+                        return (false, null, null, "HUB_FULL", "Maximum active rooms reached.");
 
-                room = new HubRoom(roomId);
-                _rooms[roomId] = room;
+                    room = new HubRoom(roomId);
+                    _rooms[roomId] = room;
+                }
             }
 
-            lock (room.Lock)
+            await room.ControlLock.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                if (room.Peers.Count >= SyncProtocol.MaxPeersPerRoom)
-                    return (false, null, null, "ROOM_FULL", "Room has reached maximum capacity.");
+                HubPeer peer;
+                byte[] welcomeBytes;
+                byte[]? cachedState;
+                byte[] roomUpdateBytes;
+                List<HubPeer> otherPeers;
 
-                room.NextPeerSeq++;
-                string peerId = $"p{room.NextPeerSeq}";
-                string peerName = string.IsNullOrWhiteSpace(msg.Name) ? peerId : msg.Name.Trim();
-                if (peerName.Length > 32)
-                    peerName = peerName[..32];
-
-                peer = new HubPeer(peerId, peerName, roomId, ws);
-                room.Peers[peerId] = peer;
-
-                if (room.HostPeerId is null && string.Equals(msg.Role, "host", StringComparison.OrdinalIgnoreCase))
-                    room.HostPeerId = peerId;
-
-                List<SyncPeerInfo> peersSnapshot = room.SnapshotPeersUnsafe();
-                welcomeBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                lock (_roomsLock)
                 {
-                    Type = SyncProtocol.TypeWelcome,
-                    Version = SyncProtocol.ProtocolVersion,
-                    Room = roomId,
-                    PeerId = peerId,
-                    HostPeerId = room.HostPeerId,
-                    Peers = peersSnapshot
-                });
-                cachedState = room.LastStateBytes;
-                roomUpdateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                    if (room.IsRemoved)
+                        continue;
+
+                    lock (room.Lock)
+                    {
+                        if (room.Peers.Count >= SyncProtocol.MaxPeersPerRoom)
+                            return (false, null, null, "ROOM_FULL", "Room has reached maximum capacity.");
+
+                        room.NextPeerSeq++;
+                        string peerId = $"p{room.NextPeerSeq}";
+                        string peerName = string.IsNullOrWhiteSpace(msg.Name) ? peerId : msg.Name.Trim();
+                        if (peerName.Length > 32)
+                            peerName = peerName[..32];
+
+                        peer = new HubPeer(peerId, peerName, roomId, ws);
+                        room.Peers[peerId] = peer;
+
+                        if (room.HostPeerId is null && string.Equals(msg.Role, "host", StringComparison.OrdinalIgnoreCase))
+                            room.HostPeerId = peerId;
+
+                        List<SyncPeerInfo> peersSnapshot = room.SnapshotPeersUnsafe();
+                        welcomeBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                        {
+                            Type = SyncProtocol.TypeWelcome,
+                            Version = SyncProtocol.ProtocolVersion,
+                            Room = roomId,
+                            PeerId = peerId,
+                            HostPeerId = room.HostPeerId,
+                            Peers = peersSnapshot
+                        });
+                        cachedState = room.LastStateBytes;
+                        roomUpdateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                        {
+                            Type = SyncProtocol.TypeRoomUpdate,
+                            Version = SyncProtocol.ProtocolVersion,
+                            Room = roomId,
+                            HostPeerId = room.HostPeerId,
+                            Peers = peersSnapshot
+                        });
+                        otherPeers = new List<HubPeer>(room.Peers.Count);
+                        foreach (HubPeer existing in room.Peers.Values)
+                        {
+                            if (existing.Id != peerId)
+                                otherPeers.Add(existing);
+                        }
+                    }
+                }
+
+                await peer.SendBytesAsync(welcomeBytes, ct).ConfigureAwait(false);
+                if (cachedState is not null)
+                    await peer.SendBytesAsync(cachedState, ct).ConfigureAwait(false);
+
+                byte[]? newerState;
+                lock (room.Lock)
                 {
-                    Type = SyncProtocol.TypeRoomUpdate,
-                    Version = SyncProtocol.ProtocolVersion,
-                    Room = roomId,
-                    HostPeerId = room.HostPeerId,
-                    Peers = peersSnapshot
-                });
-                broadcastTargets = new List<HubPeer>(room.Peers.Values);
+                    peer.IsWelcomed = true;
+                    newerState = room.LastStateBytes is not null && !ReferenceEquals(room.LastStateBytes, cachedState)
+                        ? room.LastStateBytes
+                        : null;
+                }
+
+                if (newerState is not null)
+                    await peer.SendBytesAsync(newerState, ct).ConfigureAwait(false);
+
+                if (otherPeers.Count > 0)
+                    await BroadcastAsync(otherPeers, roomUpdateBytes, ct).ConfigureAwait(false);
+
+                return (true, peer, room, null, null);
+            }
+            finally
+            {
+                room.ControlLock.Release();
             }
         }
-
-        await peer.SendBytesAsync(welcomeBytes, ct).ConfigureAwait(false);
-        if (cachedState is not null)
-            await peer.SendBytesAsync(cachedState, ct).ConfigureAwait(false);
-
-        await BroadcastAsync(broadcastTargets, roomUpdateBytes, ct).ConfigureAwait(false);
-
-        return (true, peer, room, null, null);
     }
 
     private static async Task HandleClaimHostAsync(HubRoom room, HubPeer peer, CancellationToken ct)
     {
-        byte[]? updateBytes = null;
-        List<HubPeer>? targets = null;
-
-        lock (room.Lock)
+        await room.ControlLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            if (room.HostPeerId == peer.Id)
-                return;
+            byte[]? updateBytes = null;
+            List<HubPeer>? targets = null;
 
-            room.HostPeerId = peer.Id;
-            room.LastStateBytes = null;
-            updateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+            lock (room.Lock)
             {
-                Type = SyncProtocol.TypeRoomUpdate,
-                Version = SyncProtocol.ProtocolVersion,
-                Room = room.RoomId,
-                HostPeerId = room.HostPeerId,
-                Peers = room.SnapshotPeersUnsafe()
-            });
-            targets = new List<HubPeer>(room.Peers.Values);
-        }
+                if (room.IsRemoved || !room.Peers.ContainsKey(peer.Id) || room.HostPeerId == peer.Id)
+                    return;
 
-        await BroadcastAsync(targets, updateBytes, ct).ConfigureAwait(false);
+                room.HostPeerId = peer.Id;
+                room.LastStateBytes = null;
+                updateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                {
+                    Type = SyncProtocol.TypeRoomUpdate,
+                    Version = SyncProtocol.ProtocolVersion,
+                    Room = room.RoomId,
+                    HostPeerId = room.HostPeerId,
+                    Peers = room.SnapshotPeersUnsafe()
+                });
+                targets = new List<HubPeer>(room.Peers.Values);
+            }
+
+            await BroadcastAsync(targets, updateBytes, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            room.ControlLock.Release();
+        }
     }
 
     private static async Task HandleReleaseHostAsync(HubRoom room, HubPeer peer, CancellationToken ct)
     {
-        byte[]? updateBytes = null;
-        List<HubPeer>? targets = null;
-
-        lock (room.Lock)
+        await room.ControlLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            if (room.HostPeerId != peer.Id)
-                return;
+            byte[]? updateBytes = null;
+            List<HubPeer>? targets = null;
 
-            room.HostPeerId = null;
-            room.LastStateBytes = null;
-            updateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+            lock (room.Lock)
             {
-                Type = SyncProtocol.TypeRoomUpdate,
-                Version = SyncProtocol.ProtocolVersion,
-                Room = room.RoomId,
-                HostPeerId = null,
-                Peers = room.SnapshotPeersUnsafe()
-            });
-            targets = new List<HubPeer>(room.Peers.Values);
-        }
+                if (room.IsRemoved || !room.Peers.ContainsKey(peer.Id) || room.HostPeerId != peer.Id)
+                    return;
 
-        await BroadcastAsync(targets, updateBytes, ct).ConfigureAwait(false);
+                room.HostPeerId = null;
+                room.LastStateBytes = null;
+                updateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                {
+                    Type = SyncProtocol.TypeRoomUpdate,
+                    Version = SyncProtocol.ProtocolVersion,
+                    Room = room.RoomId,
+                    HostPeerId = null,
+                    Peers = room.SnapshotPeersUnsafe()
+                });
+                targets = new List<HubPeer>(room.Peers.Values);
+            }
+
+            await BroadcastAsync(targets, updateBytes, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            room.ControlLock.Release();
+        }
     }
 
     private static async Task HandleStateAsync(HubRoom room, HubPeer sender, byte[] rawBytes, CancellationToken ct)
@@ -516,7 +570,7 @@ internal sealed class DirectWebSocketHub : IAsyncDisposable
                 targets = new List<HubPeer>(room.Peers.Count);
                 foreach (HubPeer p in room.Peers.Values)
                 {
-                    if (p.Id != sender.Id)
+                    if (p.Id != sender.Id && p.IsWelcomed)
                         targets.Add(p);
                 }
             }
@@ -540,44 +594,64 @@ internal sealed class DirectWebSocketHub : IAsyncDisposable
         await BroadcastAsync(targets, rawBytes, ct).ConfigureAwait(false);
     }
 
-    private async Task HandlePeerDisconnectedAsync(HubRoom room, HubPeer peer)
+    private async Task HandlePeerDisconnectedAsync(HubRoom room, HubPeer peer, CancellationToken ct)
     {
-        byte[]? updateBytes = null;
-        List<HubPeer>? targets = null;
-
-        lock (_roomsLock)
-        {
-            lock (room.Lock)
-            {
-                room.Peers.Remove(peer.Id);
-                if (room.HostPeerId == peer.Id)
-                {
-                    room.HostPeerId = null;
-                    room.LastStateBytes = null;
-                }
-
-                if (room.Peers.Count == 0)
-                {
-                    _rooms.Remove(room.RoomId);
-                    return;
-                }
-
-                updateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
-                {
-                    Type = SyncProtocol.TypeRoomUpdate,
-                    Version = SyncProtocol.ProtocolVersion,
-                    Room = room.RoomId,
-                    HostPeerId = room.HostPeerId,
-                    Peers = room.SnapshotPeersUnsafe()
-                });
-                targets = new List<HubPeer>(room.Peers.Values);
-            }
-        }
-
-        if (targets is null || updateBytes is null)
+        if (ct.IsCancellationRequested)
             return;
 
-        await BroadcastAsync(targets, updateBytes, CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await room.ControlLock.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            byte[]? updateBytes = null;
+            List<HubPeer>? targets = null;
+
+            lock (_roomsLock)
+            {
+                lock (room.Lock)
+                {
+                    room.Peers.Remove(peer.Id);
+                    if (room.HostPeerId == peer.Id)
+                    {
+                        room.HostPeerId = null;
+                        room.LastStateBytes = null;
+                    }
+
+                    if (room.Peers.Count == 0)
+                    {
+                        room.IsRemoved = true;
+                        _rooms.Remove(room.RoomId);
+                        return;
+                    }
+
+                    updateBytes = SyncProtocol.Serialize(new SyncWireEnvelope
+                    {
+                        Type = SyncProtocol.TypeRoomUpdate,
+                        Version = SyncProtocol.ProtocolVersion,
+                        Room = room.RoomId,
+                        HostPeerId = room.HostPeerId,
+                        Peers = room.SnapshotPeersUnsafe()
+                    });
+                    targets = new List<HubPeer>(room.Peers.Values);
+                }
+            }
+
+            if (targets is null || updateBytes is null)
+                return;
+
+            await BroadcastAsync(targets, updateBytes, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            room.ControlLock.Release();
+        }
     }
 
     private static Task BroadcastAsync(List<HubPeer> targets, byte[] payload, CancellationToken ct)

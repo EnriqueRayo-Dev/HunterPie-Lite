@@ -34,6 +34,18 @@ public sealed class SyncEngineIntegrationTests
         Assert.Fail(message);
     }
 
+    private static async Task WaitUntilAsync(Func<bool> condition, Func<string> failureMessage, int timeoutMs = 4000)
+    {
+        long deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (condition())
+                return;
+            await Task.Delay(25).ConfigureAwait(false);
+        }
+        Assert.Fail(failureMessage());
+    }
+
     private static LocalClientContext MakeCtx(string playerName, int slot, int stageId = 100, int lockedTk = 0, int lockedId = 0) => new(
         ConnectionState: BackendConnectionState.Attached,
         StatusDetail: "1.43.0.0",
@@ -692,7 +704,9 @@ public sealed class SyncEngineIntegrationTests
 
         await friendInCamp.ApplyConfigAsync();
         await friendTwo.ApplyConfigAsync();
-        await WaitUntilAsync(() => friendInCamp.Status.PeerCount == 3 && friendTwo.Status.PeerCount == 3);
+        await WaitUntilAsync(
+            () => friendInCamp.Status.PeerCount == 3 && friendTwo.Status.PeerCount == 3,
+            () => $"Peers did not reach PeerCount=3. host={host.Status}, friendInCamp={friendInCamp.Status}, friendTwo={friendTwo.Status}");
 
         // FriendInCamp sends multiple local solo snapshots (Slot 0) -> MUST NOT steal Host!
         friendInCamp.OnLocalRawSnapshotCaptured(campSnap, MakeCtx("FriendInCamp", 0, stageId: 12));
@@ -705,7 +719,10 @@ public sealed class SyncEngineIntegrationTests
 
         // Now RealHost disconnects -> remaining peers MUST failover and elect a new Host cleanly!
         await host.DisconnectAsync();
-        await WaitUntilAsync(() => string.IsNullOrEmpty(friendTwo.Status.HostPeerId) && friendTwo.Status.PeerCount == 2);
+        await WaitUntilAsync(
+            () => string.IsNullOrEmpty(friendInCamp.Status.HostPeerId) && friendInCamp.Status.PeerCount == 2
+                && string.IsNullOrEmpty(friendTwo.Status.HostPeerId) && friendTwo.Status.PeerCount == 2,
+            () => $"Remaining peers did not observe host disconnect. friendInCamp={friendInCamp.Status}, friendTwo={friendTwo.Status}");
 
         Interlocked.Add(ref fakeNow, 2500);
         friendInCamp.OnLocalRawSnapshotCaptured(campSnap, MakeCtx("FriendInCamp", 0, stageId: 12));
@@ -713,6 +730,50 @@ public sealed class SyncEngineIntegrationTests
 
         await WaitUntilAsync(() => friendInCamp.Status.IsLocalHost || friendTwo.Status.IsLocalHost,
             message: "Remaining peers failed to elect a new Host after previous Host disconnected.");
+    }
+
+    [TestMethod]
+    public async Task DirectHub_ConcurrentJoins_NeverDeliverStaleRoomSnapshot()
+    {
+        for (int round = 1; round <= 5; round++)
+        {
+            await using var hub = new DirectWebSocketHub(IPAddress.Loopback, 0);
+            hub.Start();
+
+            SyncOptions MakeOpts(bool autoClaimHost) => new()
+            {
+                Mode = SyncMode.ManualRoom,
+                Transport = SyncTransportKind.Relay,
+                RelayUrl = hub.LoopbackUri.ToString(),
+                RoomCode = $"MHW-R{round:D3}",
+                AutoClaimHost = autoClaimHost
+            };
+
+            await using var host = new SyncSessionManager(new LiteConfig { Sync = MakeOpts(autoClaimHost: true) });
+            var clients = new SyncSessionManager[4];
+            for (int i = 0; i < clients.Length; i++)
+                clients[i] = new SyncSessionManager(new LiteConfig { Sync = MakeOpts(autoClaimHost: false) });
+
+            try
+            {
+                RawHuntSnapshot hostHunt = MakeHunt(400 + round, 100, monsterHp: 18500f, deaths: 0,
+                    new RawPartyMemberState("Host", Weapon.Greatsword, 4000, 0, false, true, 0f, 30f));
+                host.OnLocalRawSnapshotCaptured(hostHunt, MakeCtx("Host", 0));
+                await host.ApplyConfigAsync();
+                await WaitUntilAsync(() => host.Status.IsLocalHost,
+                    () => $"Round {round}: Host did not claim host. host={host.Status}");
+
+                await Task.WhenAll(clients.Select(c => c.ApplyConfigAsync()));
+                await WaitUntilAsync(
+                    () => host.Status.PeerCount == 5 && clients.All(c => c.Status.PeerCount == 5 && c.Status.UsingRemoteData),
+                    () => $"Round {round}: Concurrent join left stale room state. host={host.Status}, clients=[{string.Join(" | ", clients.Select(c => c.Status.ToString()))}]");
+            }
+            finally
+            {
+                for (int i = 0; i < clients.Length; i++)
+                    await clients[i].DisposeAsync();
+            }
+        }
     }
 
     [TestMethod]
