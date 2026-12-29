@@ -577,7 +577,8 @@ public sealed class SnapshotProjector
                 Percentage: pct,
                 Slot: m.Slot,
                 IsMyself: isMyself,
-                IsNpc: m.IsNpc
+                IsNpc: m.IsNpc,
+                HunterRank: m.IsNpc ? 0 : Math.Max(0, m.HunterRank)
             ));
         }
 

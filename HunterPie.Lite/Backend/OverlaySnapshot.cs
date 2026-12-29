@@ -123,7 +123,8 @@ public sealed record PartyMemberSnapshot(
     float Percentage,
     int Slot,
     bool IsMyself,
-    bool IsNpc);
+    bool IsNpc,
+    int HunterRank = 0);
 
 public sealed record DamageSnapshot(
     int TotalDamage,

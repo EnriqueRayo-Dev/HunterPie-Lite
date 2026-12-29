@@ -1052,6 +1052,7 @@ internal sealed class SyncSessionManager : IAsyncDisposable, IDisposable
             hc.Add(m.Weapon);
             hc.Add(m.Slot);
             hc.Add(m.IsQuestLeader);
+            hc.Add(m.HunterRank);
             hc.Add((int)m.ActiveCombatSec);
         }
 

@@ -123,6 +123,10 @@ public sealed class SyncUiAndDemoTests
         Assert.IsFalse(esSnap.Monsters[0].Ailments.First(a => a.Id == "AILMENT_MOUNT").IsHitCountMechanic);
         Assert.AreEqual("Arco", esSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).WeaponName);
         Assert.AreEqual("Bow", enSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).WeaponName);
+        Assert.AreEqual(142, esSnap.Damage.Members.First(m => m.Slot == 0).HunterRank);
+        Assert.AreEqual(98, esSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).HunterRank);
+        Assert.AreEqual(64, esSnap.Damage.Members.First(m => m.Weapon == Weapon.ChargeBlade).HunterRank);
+        Assert.AreEqual(0, esSnap.Damage.Members.First(m => m.IsNpc).HunterRank);
     }
 
     [TestMethod]
@@ -150,13 +154,16 @@ public sealed class SyncUiAndDemoTests
             "SYNC_TOAST_INVITE_INVALID", "SYNC_TOAST_INVITE_ERR",
             "TIP_SYNC_TOKEN_T", "TIP_SYNC_TOKEN_B", "TIP_SYNC_TOKEN_CLR_T", "TIP_SYNC_TOKEN_CLR_B",
             "SYNC_SEC_INVITE", "SYNC_SEC_RELAY",
+            "SYNC_SEC_LINKED", "SYNC_SIMPLE_JUST_LINKED", "SYNC_SIMPLE_LINKED_DESC",
+            "SYNC_BTN_COPIED_OK", "SYNC_BTN_CHANGE_INVITE", "TIP_SYNC_CHANGE_T", "TIP_SYNC_CHANGE_B",
             "SYNC_STATE_UNCONFIGURED", "SYNC_SIMPLE_READY_PRIVATE", "SYNC_SIMPLE_READY_PUBLIC",
             "SYNC_SIMPLE_UNCONFIGURED_HINT", "SYNC_SIMPLE_AUTO_DESC", "SYNC_SIMPLE_AUTO_TOGGLE",
             "SYNC_BTN_ADVANCED", "SYNC_BTN_SIMPLE",
             "TIP_SYNC_SIMPLE_AUTO_T", "TIP_SYNC_SIMPLE_AUTO_B",
             "TIP_SYNC_ADVANCED_T", "TIP_SYNC_ADVANCED_B",
             "TIP_SYNC_SIMPLE_T", "TIP_SYNC_SIMPLE_B",
-            "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B", "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B"
+            "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B", "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B",
+            "RANK_SHORT", "SETTINGS_SHOW_HR", "TIP_SHOW_HR_T", "TIP_SHOW_HR_B"
         ];
 
         var repo = new LiteLocalizationRepository("es-mx.xml", GetLanguagesDir());
@@ -236,6 +243,8 @@ public sealed class SyncUiAndDemoTests
 
             Assert.IsTrue(hostPanel.TryCopyInvite());
             Assert.AreEqual("hplite://wss://sync.example.com/ws?room=MHW-9Z2K#PrivToken_99", clipboard);
+            Assert.AreEqual("SYNC_TOAST_INVITE_COPIED", hostPanel.ActiveSyncToastKey);
+            Assert.IsFalse(hostPanel.ActiveSyncToastIsError);
 
             // Ctrl+C must NOT copy raw RelayToken
             string? sentinel = "KEEP_ME";
@@ -245,8 +254,8 @@ public sealed class SyncUiAndDemoTests
             Assert.AreEqual(sentinel, clipboard);
             hostPanel.CommitActiveTextField();
 
-            // Client 1-click paste invite
-            clipboard = "hplite://wss://sync.example.com/ws?room=MHW-9Z2K#PrivToken_99";
+            // Client invalid clipboard gives red error toast feedback
+            clipboard = "not-an-invite";
             var clientCfg = new LiteConfig { Sync = new SyncOptions { Mode = SyncMode.Off, Transport = SyncTransportKind.DirectLan } };
             var clientPanel = new DesignSettingsPanel(clientCfg, repo);
             int applied = 0;
@@ -259,8 +268,17 @@ public sealed class SyncUiAndDemoTests
                 getClipboard: () => clipboard,
                 setClipboard: t => { clipboard = t; return true; });
 
+            Assert.IsFalse(clientPanel.TryPasteInvite());
+            Assert.AreEqual(0, applied);
+            Assert.AreEqual("SYNC_TOAST_INVITE_INVALID", clientPanel.ActiveSyncToastKey);
+            Assert.IsTrue(clientPanel.ActiveSyncToastIsError);
+
+            // Client 1-click paste invite gives green success feedback
+            clipboard = "hplite://wss://sync.example.com/ws?room=MHW-9Z2K#PrivToken_99";
             Assert.IsTrue(clientPanel.TryPasteInvite());
             Assert.AreEqual(1, applied);
+            Assert.AreEqual("SYNC_TOAST_INVITE_APPLIED", clientPanel.ActiveSyncToastKey);
+            Assert.IsFalse(clientPanel.ActiveSyncToastIsError);
             Assert.AreEqual(SyncTransportKind.Relay, clientCfg.Sync.Transport);
             Assert.AreEqual(SyncMode.ManualRoom, clientCfg.Sync.Mode);
             Assert.AreEqual("wss://sync.example.com/ws", clientCfg.Sync.RelayUrl);
@@ -334,5 +352,51 @@ public sealed class SyncUiAndDemoTests
             other, overlay, game, otherPid, ownPid, gamePid, "Chrome_WidgetWin_1", elapsedSinceEnterMs: 500));
         Assert.IsTrue(OverlayWindow.ShouldAutoExitDesignOnForeground(
             other, overlay, game, otherPid, ownPid, gamePid, "Windows.UI.Core.CoreWindow", elapsedSinceEnterMs: 500));
+    }
+
+    [TestMethod]
+    public void SyncProtocol_RoundTripsHunterRank_AndClearsNpcRank()
+    {
+        var raw = new RawHuntSnapshot(
+            IsInHuntingZone: true,
+            IsInQuest: true,
+            QuestId: 392,
+            StageId: 4,
+            Monsters: [],
+            Party: new RawPartyState(
+                IsInQuest: true,
+                QuestId: 392,
+                StageId: 4,
+                CombatElapsedSec: 100f,
+                IsCombatFrozen: false,
+                QuestDeaths: 0,
+                QuestMaxDeaths: 3,
+                Members:
+                [
+                    new RawPartyMemberState("Host", Weapon.Greatsword, 5000, 0, false, true, 0f, 90f, HunterRank: 215),
+                    new RawPartyMemberState("Client", Weapon.Bow, 4200, 1, false, false, 5f, 85f, HunterRank: 84),
+                    new RawPartyMemberState("Olivia", Weapon.Hammer, 2000, 2, true, false, 0f, 80f, HunterRank: 100)
+                ]),
+            TimestampMs: 1000);
+
+        SyncWireEnvelope env = SyncProtocol.BuildStateEnvelopeWithinLimit(seq: 7, ts: 1000, raw);
+        byte[] bytes = SyncProtocol.Serialize(env);
+        Assert.IsTrue(SyncProtocol.TryDeserialize(bytes, out SyncWireEnvelope? decoded));
+        Assert.IsNotNull(decoded?.State);
+
+        RawHuntSnapshot roundTripped = SyncProtocol.FromDto(decoded.State, receivedAtMs: 1050);
+        Assert.AreEqual(215, roundTripped.Party.Members[0].HunterRank);
+        Assert.AreEqual(84, roundTripped.Party.Members[1].HunterRank);
+        Assert.AreEqual(0, roundTripped.Party.Members[2].HunterRank, "NPC placeholder HunterRank must be cleared to 0.");
+
+        var repo = new LiteLocalizationRepository("es-mx.xml", GetLanguagesDir());
+        var localCtx = new LocalClientContext(
+            BackendConnectionState.Attached, "1.43.0.0", IntPtr.Zero, true, true, false, 4,
+            "Client", 1, Weapon.Bow, 0, 0, 0, 0, 100, 90f, 1050);
+        OverlaySnapshot snap = new SnapshotProjector(new LiteConfig(), repo).Project(roundTripped, localCtx);
+
+        Assert.AreEqual(215, snap.Damage.Members.First(m => m.Name == "Host").HunterRank);
+        Assert.AreEqual(84, snap.Damage.Members.First(m => m.Name == "Client").HunterRank);
+        Assert.AreEqual(0, snap.Damage.Members.First(m => m.IsNpc).HunterRank);
     }
 }

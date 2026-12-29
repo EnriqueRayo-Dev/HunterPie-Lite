@@ -1119,6 +1119,7 @@ public sealed class WildsBackendHost : IDisposable
             }
 
             bool isNpc = m.Type == MemberType.Companion;
+            int hunterRank = isNpc ? 0 : Math.Max(0, m.MasterRank > 0 ? m.MasterRank : (m.IsMyself ? game.Player.HighRank : 0));
             memberStates.Add(new RawPartyMemberState(
                 Name: string.IsNullOrWhiteSpace(m.Name) ? $"Hunter {m.Slot + 1}" : m.Name,
                 Weapon: m.Weapon,
@@ -1127,7 +1128,8 @@ public sealed class WildsBackendHost : IDisposable
                 IsNpc: isNpc,
                 IsQuestLeader: m.Slot == 0 && !isNpc,
                 FirstHitOffsetSec: firstHitOffsetSec,
-                ActiveCombatSec: activeCombatSec
+                ActiveCombatSec: activeCombatSec,
+                HunterRank: hunterRank
             ));
         }
 
@@ -1164,6 +1166,7 @@ public sealed class WildsBackendHost : IDisposable
         {
             IPartyMember m = rawMembers[i];
             bool isNpc = m.Type == MemberType.Companion;
+            int hunterRank = isNpc ? 0 : Math.Max(0, m.MasterRank > 0 ? m.MasterRank : (m.IsMyself ? game.Player.HighRank : 0));
             members.Add(new RawPartyMemberState(
                 Name: string.IsNullOrWhiteSpace(m.Name) ? $"Hunter {m.Slot + 1}" : m.Name,
                 Weapon: m.Weapon,
@@ -1172,7 +1175,8 @@ public sealed class WildsBackendHost : IDisposable
                 IsNpc: isNpc,
                 IsQuestLeader: m.Slot == 0 && !isNpc,
                 FirstHitOffsetSec: 0f,
-                ActiveCombatSec: 1f
+                ActiveCombatSec: 1f,
+                HunterRank: hunterRank
             ));
         }
 

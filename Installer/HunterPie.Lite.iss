@@ -3,7 +3,7 @@
 ; official Windows Start Menu + Desktop shortcuts, Windows Apps & Features uninstaller, and config-preserving upgrades.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.0"
+  #define MyAppVersion "2.1.1"
 #endif
 
 #ifndef SourceDir

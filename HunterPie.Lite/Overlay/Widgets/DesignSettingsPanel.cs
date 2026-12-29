@@ -127,6 +127,7 @@ public sealed class DesignSettingsPanel
     private SyncTextField _activeTextField = SyncTextField.None;
     private string _editBuffer = string.Empty;
     private string? _syncToastKey;
+    private bool _syncToastIsError;
     private long _syncToastUntilMs;
     private bool _showAdvancedSync;
 
@@ -169,6 +170,8 @@ public sealed class DesignSettingsPanel
     public string? HotkeyFeedbackKey => _hotkeyFeedbackKey;
     public bool IsEditingText => _activeTextField != SyncTextField.None;
     public bool ShowAdvancedSync { get => _showAdvancedSync; set => _showAdvancedSync = value; }
+    internal string? ActiveSyncToastKey => _syncToastKey;
+    internal bool ActiveSyncToastIsError => _syncToastIsError;
     public SyncTextField ActiveTextField => _activeTextField;
     public string ActiveEditBuffer => _editBuffer;
     public SettingsTab ActiveTab { get; set; } = SettingsTab.Monsters;
@@ -376,11 +379,11 @@ public sealed class DesignSettingsPanel
         string invite = SyncProtocol.FormatInvite(opts.RelayUrl, opts.RelayToken, opts.Mode, opts.RoomCode);
         if (string.IsNullOrEmpty(invite) || !_setClipboard(invite))
         {
-            ShowSyncToast("SYNC_TOAST_INVITE_ERR");
+            ShowSyncToast("SYNC_TOAST_INVITE_ERR", isError: true, durationMs: 3500);
             return false;
         }
 
-        ShowSyncToast("SYNC_TOAST_INVITE_COPIED");
+        ShowSyncToast("SYNC_TOAST_INVITE_COPIED", isError: false, durationMs: 3000);
         return true;
     }
 
@@ -389,7 +392,7 @@ public sealed class DesignSettingsPanel
         string? clip = _getClipboard();
         if (!SyncProtocol.TryParseInvite(clip, out SyncInvitePayload invite))
         {
-            ShowSyncToast("SYNC_TOAST_INVITE_INVALID");
+            ShowSyncToast("SYNC_TOAST_INVITE_INVALID", isError: true, durationMs: 4000);
             return false;
         }
 
@@ -407,7 +410,7 @@ public sealed class DesignSettingsPanel
         opts.Sanitize();
         _config.Save();
         _applySyncConfig();
-        ShowSyncToast("SYNC_TOAST_INVITE_APPLIED");
+        ShowSyncToast("SYNC_TOAST_INVITE_APPLIED", isError: false, durationMs: 4500);
         return true;
     }
 
@@ -461,10 +464,11 @@ public sealed class DesignSettingsPanel
         _config.Save();
     }
 
-    private void ShowSyncToast(string locKey)
+    private void ShowSyncToast(string locKey, bool isError = false, int durationMs = 3500)
     {
         _syncToastKey = locKey;
-        _syncToastUntilMs = Environment.TickCount64 + 2500;
+        _syncToastIsError = isError;
+        _syncToastUntilMs = Environment.TickCount64 + durationMs;
     }
 
     private static int GetFieldMaxLength(SyncTextField field) => field switch
@@ -1454,7 +1458,10 @@ public sealed class DesignSettingsPanel
         SyncStatusSnapshot st = _getSyncStatus();
         long nowMs = Environment.TickCount64;
         if (_syncToastKey is not null && nowMs > _syncToastUntilMs)
+        {
             _syncToastKey = null;
+            _syncToastIsError = false;
+        }
 
         // --- Live Status Card ---
         float statusH = 36f;
@@ -1488,7 +1495,7 @@ public sealed class DesignSettingsPanel
                 ? st.LastError
                 : (!string.IsNullOrEmpty(st.ActiveRoomId) ? st.ActiveRoomId : (opts.RoomCode.Length > 0 ? opts.RoomCode : "—")));
         ID2D1SolidColorBrush subBrush = _syncToastKey is not null
-            ? res.HealthGreen
+            ? (_syncToastIsError ? res.HealthRed : res.HealthGreen)
             : (!string.IsNullOrEmpty(st.LastError) ? res.HealthRed : res.TextMuted);
         ctx.DrawText(subLine, res.BadgeFont, new Rect(x + 21f, cy + 19f, textW, 14f), subBrush, DrawTextOptions.Clip);
 
@@ -1618,8 +1625,12 @@ public sealed class DesignSettingsPanel
         float invBtnW = (w - invGap) * 0.5f;
         DrawActionButton(ctx, res, "SYNC_PASTE_INVITE", new RectangleF(x, cy, invBtnW, 22f),
             _loc.UiText("SYNC_BTN_PASTE_INVITE"), () => TryPasteInvite(), "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B");
+        bool advCopied = _syncToastKey == "SYNC_TOAST_INVITE_COPIED";
         DrawActionButton(ctx, res, "SYNC_COPY_INVITE", new RectangleF(x + invBtnW + invGap, cy, invBtnW, 22f),
-            _loc.UiText("SYNC_BTN_COPY_INVITE"), () => TryCopyInvite(), "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B");
+            _loc.UiText(advCopied ? "SYNC_BTN_COPIED_OK" : "SYNC_BTN_COPY_INVITE"), () => TryCopyInvite(),
+            "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B",
+            accentBorder: advCopied ? res.HealthGreen : null,
+            accentText: advCopied ? res.HealthGreen : null);
         cy += 22f + 6f;
 
         // --- Action Buttons (when Sync != Off) ---
@@ -1702,32 +1713,71 @@ public sealed class DesignSettingsPanel
 
     private void DrawSimpleSyncView(ID2D1DeviceContext ctx, RenderResources res, float x, float cy, float w, SyncOptions opts)
     {
-        // --- Quick Invite (Hero 1-click row) ---
-        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_INVITE"));
-        cy += SectionHeaderH + 4f;
-        float invGap = 6f;
-        float invBtnW = (w - invGap) * 0.5f;
-        DrawActionButton(ctx, res, "SYNC_PASTE_INVITE", new RectangleF(x, cy, invBtnW, 28f),
-            _loc.UiText("SYNC_BTN_PASTE_INVITE"), () => TryPasteInvite(), "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B");
-        DrawActionButton(ctx, res, "SYNC_COPY_INVITE", new RectangleF(x + invBtnW + invGap, cy, invBtnW, 28f),
-            _loc.UiText("SYNC_BTN_COPY_INVITE"), () => TryCopyInvite(), "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B");
-        cy += 28f + 8f;
-
-        // --- Friendly Status & Explanation Card ---
-        float infoH = 46f;
-        var infoRR = new RoundedRectangle(new RectangleF(x, cy, w, infoH), 5f, 5f);
-        ctx.FillRoundedRectangle(infoRR, res.SubBlockBg);
-        ctx.DrawRoundedRectangle(infoRR, res.SubBlockBorder, 0.9f);
-
         bool configured = !string.IsNullOrEmpty(opts.RelayUrl);
-        string topMsg = configured
-            ? _loc.UiText(!string.IsNullOrEmpty(opts.RelayToken) ? "SYNC_SIMPLE_READY_PRIVATE" : "SYNC_SIMPLE_READY_PUBLIC")
-            : _loc.UiText("SYNC_SIMPLE_UNCONFIGURED_HINT");
-        ctx.DrawText(topMsg, res.SmallFont, new Rect(x + 9f, cy + 5f, w - 18f, 16f),
-            configured ? res.HealthGreen : res.TextSecondary, DrawTextOptions.Clip);
-        ctx.DrawText(_loc.UiText("SYNC_SIMPLE_AUTO_DESC"), res.BadgeFont, new Rect(x + 9f, cy + 20f, w - 18f, 24f),
-            res.TextMuted, DrawTextOptions.Clip);
-        cy += infoH + 10f;
+        bool hasErrorToast = _syncToastKey is not null && _syncToastIsError;
+
+        if (!configured)
+        {
+            // --- Unconfigured State: Single prominent Paste Invite CTA ---
+            DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_INVITE"));
+            cy += SectionHeaderH + 4f;
+            DrawActionButton(ctx, res, "SYNC_PASTE_INVITE", new RectangleF(x, cy, w, 30f),
+                _loc.UiText("SYNC_BTN_PASTE_INVITE"), () => TryPasteInvite(),
+                "TIP_SYNC_INV_PASTE_T", "TIP_SYNC_INV_PASTE_B",
+                accentBorder: res.DesignBorder);
+            cy += 30f + 8f;
+
+            // Onboarding / error feedback card
+            float infoH = 48f;
+            var infoRR = new RoundedRectangle(new RectangleF(x, cy, w, infoH), 5f, 5f);
+            ctx.FillRoundedRectangle(infoRR, res.SubBlockBg);
+            ctx.DrawRoundedRectangle(infoRR, hasErrorToast ? res.HealthRed : res.SubBlockBorder, hasErrorToast ? 1.1f : 0.9f);
+
+            string topMsg = hasErrorToast
+                ? _loc.UiText(_syncToastKey!)
+                : _loc.UiText("SYNC_SIMPLE_UNCONFIGURED_HINT");
+            ctx.DrawText(topMsg, res.SmallFont, new Rect(x + 9f, cy + 5f, w - 18f, 16f),
+                hasErrorToast ? res.HealthRed : res.TextPrimary, DrawTextOptions.Clip);
+            ctx.DrawText(_loc.UiText("SYNC_SIMPLE_AUTO_DESC"), res.BadgeFont, new Rect(x + 9f, cy + 22f, w - 18f, 24f),
+                res.TextMuted, DrawTextOptions.Clip);
+            cy += infoH + 10f;
+        }
+        else
+        {
+            // --- Linked State: Hide "Paste Invite", show clear confirmation card + Copy / Change ---
+            DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SYNC_SEC_LINKED"));
+            cy += SectionHeaderH + 4f;
+
+            float cardH = 52f;
+            ID2D1SolidColorBrush accent = hasErrorToast ? res.HealthRed : res.HealthGreen;
+            var cardRR = new RoundedRectangle(new RectangleF(x, cy, w, cardH), 5f, 5f);
+            ctx.FillRoundedRectangle(cardRR, res.SubBlockBg);
+            ctx.DrawRoundedRectangle(cardRR, accent, 1.1f);
+            ctx.FillRoundedRectangle(new RoundedRectangle(new RectangleF(x + 1.5f, cy + 5f, 3f, cardH - 10f), 1.5f, 1.5f), accent);
+
+            string topMsg = _syncToastKey == "SYNC_TOAST_INVITE_APPLIED"
+                ? _loc.UiText("SYNC_SIMPLE_JUST_LINKED")
+                : (hasErrorToast
+                    ? _loc.UiText(_syncToastKey!)
+                    : _loc.UiText(!string.IsNullOrEmpty(opts.RelayToken) ? "SYNC_SIMPLE_READY_PRIVATE" : "SYNC_SIMPLE_READY_PUBLIC"));
+            ctx.DrawText(topMsg, res.SmallFont, new Rect(x + 11f, cy + 5f, w - 20f, 16f), accent, DrawTextOptions.Clip);
+            ctx.DrawText(_loc.UiText("SYNC_SIMPLE_LINKED_DESC"), res.BadgeFont, new Rect(x + 11f, cy + 22f, w - 20f, 26f),
+                res.TextSecondary, DrawTextOptions.Clip);
+            cy += cardH + 8f;
+
+            const float changeW = 84f;
+            const float btnGap = 6f;
+            bool copiedOk = _syncToastKey == "SYNC_TOAST_INVITE_COPIED";
+            DrawActionButton(ctx, res, "SYNC_COPY_INVITE", new RectangleF(x, cy, w - changeW - btnGap, 24f),
+                _loc.UiText(copiedOk ? "SYNC_BTN_COPIED_OK" : "SYNC_BTN_COPY_INVITE"), () => TryCopyInvite(),
+                "TIP_SYNC_INV_COPY_T", "TIP_SYNC_INV_COPY_B",
+                accentBorder: copiedOk ? res.HealthGreen : null,
+                accentText: copiedOk ? res.HealthGreen : null);
+            DrawActionButton(ctx, res, "SYNC_CHANGE_INVITE", new RectangleF(x + w - changeW, cy, changeW, 24f),
+                _loc.UiText("SYNC_BTN_CHANGE_INVITE"), () => TryPasteInvite(),
+                "TIP_SYNC_CHANGE_T", "TIP_SYNC_CHANGE_B");
+            cy += 24f + 10f;
+        }
 
         // --- Master Auto-Sync Toggle ---
         DrawToggleRow(ctx, res, x, cy, w, "S_SIMPLE_AUTO", _loc.UiText("SYNC_SIMPLE_AUTO_TOGGLE"), opts.Mode != SyncMode.Off, () =>
@@ -1736,7 +1786,7 @@ public sealed class DesignSettingsPanel
             {
                 if (string.IsNullOrWhiteSpace(opts.RelayUrl))
                 {
-                    ShowSyncToast("SYNC_TOAST_INVITE_ERR");
+                    ShowSyncToast("SYNC_TOAST_INVITE_ERR", isError: true, durationMs: 3500);
                     return;
                 }
                 opts.Transport = SyncTransportKind.Relay;
@@ -1906,6 +1956,13 @@ public sealed class DesignSettingsPanel
             _config.DamageOptions.ShowWeapon = !_config.DamageOptions.ShowWeapon;
             _config.Save();
         }, "TIP_WNAME_T", "TIP_WNAME_B");
+        cy += RowH;
+
+        DrawToggleRow(ctx, res, x, cy, w, "D_HR", _loc.UiText("SETTINGS_SHOW_HR"), _config.DamageOptions.ShowHunterRank, () =>
+        {
+            _config.DamageOptions.ShowHunterRank = !_config.DamageOptions.ShowHunterRank;
+            _config.Save();
+        }, "TIP_SHOW_HR_T", "TIP_SHOW_HR_B");
         cy += RowH;
 
         DrawToggleRow(ctx, res, x, cy, w, "D_DPS", _loc.UiText("SETTINGS_SHOW_DPS"), _config.DamageOptions.ShowDps, () =>
@@ -2668,15 +2725,17 @@ public sealed class DesignSettingsPanel
         string text,
         Action onClick,
         string? tipTitleKey = null,
-        string? tipBodyKey = null)
+        string? tipBodyKey = null,
+        ID2D1SolidColorBrush? accentBorder = null,
+        ID2D1SolidColorBrush? accentText = null)
     {
         _hitTargets.Add(new HitTarget(id, rect, onClick, tipTitleKey, tipBodyKey));
         bool hovered = _hoveredId == id;
 
         var rr = new RoundedRectangle(rect, 4.5f, 4.5f);
         ctx.FillRoundedRectangle(rr, hovered ? res.DesignHeaderBg : res.HeaderBg);
-        ctx.DrawRoundedRectangle(rr, hovered ? res.DesignBorder : res.PanelBorder, hovered ? 1.2f : 0.9f);
-        ctx.DrawText(text, res.BadgeFont, new Rect(rect.X + 3f, rect.Y, rect.Width - 6f, rect.Height), res.TextPrimary, DrawTextOptions.Clip);
+        ctx.DrawRoundedRectangle(rr, accentBorder ?? (hovered ? res.DesignBorder : res.PanelBorder), (hovered || accentBorder is not null) ? 1.2f : 0.9f);
+        ctx.DrawText(text, res.BadgeFont, new Rect(rect.X + 3f, rect.Y, rect.Width - 6f, rect.Height), accentText ?? res.TextPrimary, DrawTextOptions.Clip);
     }
 
     private void CycleLanguage(int step)

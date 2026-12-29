@@ -138,7 +138,7 @@ public static class DamageWidgetRenderer
         for (int i = 0; i < rows; i++)
         {
             PartyMemberSnapshot member = displayDamage.Members[i];
-            DrawMemberRow(ctx, res, member, options, maxDamage, cursorY + (i * RowHeight), width, showDecimals);
+            DrawMemberRow(ctx, res, loc, member, options, maxDamage, cursorY + (i * RowHeight), width, showDecimals);
         }
 
         if (designMode)
@@ -153,18 +153,19 @@ public static class DamageWidgetRenderer
             loc.IsSpanish ? "Cazador 1" : "Hunter 1",
             Core.Game.Enums.Weapon.Longsword,
             loc.LocalizeWeapon(Core.Game.Enums.Weapon.Longsword),
-            42650, 131.6f, 0.58f, 0, true, false);
+            42650, 131.6f, 0.58f, 0, true, false, HunterRank: 142);
         var sample2 = new PartyMemberSnapshot(
             loc.IsSpanish ? "Cazador 2" : "Hunter 2",
             Core.Game.Enums.Weapon.Bow,
             loc.LocalizeWeapon(Core.Game.Enums.Weapon.Bow),
-            30890, 95.3f, 0.42f, 1, false, false);
+            30890, 95.3f, 0.42f, 1, false, false, HunterRank: 87);
         return new DamageSnapshot(73540, 324f, 0, 3, [sample1, sample2]);
     }
 
     private static void DrawMemberRow(
         ID2D1DeviceContext ctx,
         RenderResources res,
+        LiteLocalizationRepository loc,
         PartyMemberSnapshot member,
         DamageWidgetOptions options,
         int maxDamage,
@@ -195,9 +196,12 @@ public static class DamageWidgetRenderer
         float textX = Padding + iconColW;
         float textW = innerW - iconColW;
 
-        // --- Line 1: Player Name [+ Weapon] (left) | Contribution % (right, fixed non-overlapping column) ---
+        // --- Line 1: Player Name [+ Weapon] (left) | [RC/HR Pill] | Contribution % (right, fixed non-overlapping columns) ---
         float pctColW = options.ShowPercentage ? 58f : 0f;
-        float nameColW = textW - pctColW - (pctColW > 0f ? 6f : 0f);
+        bool showHr = options.ShowHunterRank && !member.IsNpc && member.HunterRank > 0;
+        float hrColW = showHr ? 48f : 0f;
+        float reservedRight = pctColW + (pctColW > 0f && hrColW > 0f ? 4f : 0f) + hrColW;
+        float nameColW = Math.Max(40f, textW - reservedRight - (reservedRight > 0f ? 6f : 0f));
 
         string nameLabel = options.ShowWeapon
             ? $"{member.Name}  [{member.WeaponName}]"
@@ -210,6 +214,21 @@ public static class DamageWidgetRenderer
             res.TextPrimary,
             DrawTextOptions.Clip
         );
+
+        if (showHr)
+        {
+            float hrX = textX + textW - pctColW - (pctColW > 0f ? 4f : 0f) - hrColW;
+            var hrRect = new RoundedRectangle(new RectangleF(hrX, y + 1.5f, hrColW, 15f), 3.5f, 3.5f);
+            ctx.FillRoundedRectangle(hrRect, res.TrackBg);
+            ctx.DrawRoundedRectangle(hrRect, member.IsMyself ? res.DesignBorder : res.SubBlockBorder, 0.8f);
+            ctx.DrawText(
+                $"{loc.UiText("RANK_SHORT")} {member.HunterRank}",
+                res.BadgeFont,
+                new Rect(hrX, y + 1.5f, hrColW, 15f),
+                member.IsMyself ? res.TextPrimary : res.TextSecondary,
+                DrawTextOptions.Clip
+            );
+        }
 
         if (options.ShowPercentage)
         {
