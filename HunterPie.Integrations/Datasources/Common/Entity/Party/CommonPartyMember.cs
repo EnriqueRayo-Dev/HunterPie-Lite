@@ -16,6 +16,7 @@ public abstract class CommonPartyMember : IPartyMember, IEventDispatcher, IDispo
     public abstract int Slot { get; protected set; }
     public abstract bool IsMyself { get; protected set; }
     public abstract MemberType Type { get; protected set; }
+    public virtual PlayerPlatform Platform { get; protected set; } = PlayerPlatform.Unknown;
     public abstract IPlayerStatus? Status { get; }
 
     protected readonly SmartEvent<IPartyMember> _onDamageDealt = new();

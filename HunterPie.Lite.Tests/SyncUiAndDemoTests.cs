@@ -131,6 +131,10 @@ public sealed class SyncUiAndDemoTests
         Assert.AreEqual(100, esSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).Affinity);
         Assert.AreEqual(-15, esSnap.Damage.Members.First(m => m.Weapon == Weapon.ChargeBlade).Affinity);
         Assert.IsNull(esSnap.Damage.Members.First(m => m.IsNpc).Affinity);
+        Assert.AreEqual(PlayerPlatform.Steam, esSnap.Damage.Members.First(m => m.Slot == 0).Platform);
+        Assert.AreEqual(PlayerPlatform.PlayStation, esSnap.Damage.Members.First(m => m.Weapon == Weapon.Bow).Platform);
+        Assert.AreEqual(PlayerPlatform.Xbox, esSnap.Damage.Members.First(m => m.Weapon == Weapon.ChargeBlade).Platform);
+        Assert.AreEqual(PlayerPlatform.Unknown, esSnap.Damage.Members.First(m => m.IsNpc).Platform);
     }
 
     [TestMethod]
@@ -477,6 +481,149 @@ public sealed class SyncUiAndDemoTests
         {
             if (File.Exists(tempPath))
                 File.Delete(tempPath);
+        }
+    }
+
+    [TestMethod]
+    public void PlayerPlatform_Mapping_AddressMap_Config_Sync_Icons_And_Localization()
+    {
+        // 1. MHWilds EnumAuthPlatformType mapping
+        Assert.AreEqual(PlayerPlatform.PlayStation, HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.MapWildsPlatformId(1));
+        Assert.AreEqual(PlayerPlatform.PlayStation, HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.MapWildsPlatformId(2));
+        Assert.AreEqual(PlayerPlatform.Xbox, HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.MapWildsPlatformId(3));
+        Assert.AreEqual(PlayerPlatform.Xbox, HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.MapWildsPlatformId(4));
+        Assert.AreEqual(PlayerPlatform.Steam, HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.MapWildsPlatformId(5));
+        foreach (byte rawId in new byte[] { 0, 6, 7, 8, 255 })
+            Assert.AreEqual(PlayerPlatform.Unknown, HunterPie.Integrations.Datasources.MonsterHunterWilds.Entity.Player.MHWildsPlayer.MapWildsPlatformId(rawId));
+
+        // 2. Non-throwing AddressMap.TryGetOffsets against 1.43.0.0 map
+        string mapPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Address", "MonsterHunterWilds.1.43.0.0.map");
+        if (!File.Exists(mapPath))
+            mapPath = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "..", "..", "..", "HunterPie", "Address", "MonsterHunterWilds.1.43.0.0.map"));
+        Assert.IsTrue(HunterPie.Core.Address.Map.AddressMap.Parse(mapPath));
+        CollectionAssert.AreEqual(new[] { 0x10, 0x90 }, HunterPie.Core.Address.Map.AddressMap.TryGetOffsets("Network::Party::Member::Platform"));
+        Assert.IsNull(HunterPie.Core.Address.Map.AddressMap.TryGetOffsets("Network::Party::Member::DoesNotExist"));
+
+        // 3. Config default, JSON round-trip for all 4 modes, and invalid enum sanitization
+        var cfg = new LiteConfig();
+        Assert.AreEqual(PlatformDisplayMode.Icon, cfg.DamageOptions.PlatformDisplay);
+
+        string tempPath = Path.Combine(Path.GetTempPath(), $"hplite_cfg_plt_{Guid.NewGuid():N}.json");
+        try
+        {
+            foreach (PlatformDisplayMode mode in Enum.GetValues<PlatformDisplayMode>())
+            {
+                cfg.DamageOptions.PlatformDisplay = mode;
+                cfg.Save(tempPath);
+                LiteConfig loaded = LiteConfig.Load(tempPath);
+                Assert.AreEqual(mode, loaded.DamageOptions.PlatformDisplay);
+            }
+
+            cfg.DamageOptions.PlatformDisplay = (PlatformDisplayMode)999;
+            cfg.Sanitize();
+            Assert.AreEqual(PlatformDisplayMode.Icon, cfg.DamageOptions.PlatformDisplay);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+                File.Delete(tempPath);
+        }
+
+        // 4. SyncProtocol round-trip, NPC stripping, invalid wire value, and legacy JSON omission
+        var raw = new RawHuntSnapshot(
+            IsInHuntingZone: true,
+            IsInQuest: true,
+            QuestId: 393,
+            StageId: 4,
+            Monsters: [],
+            Party: new RawPartyState(
+                IsInQuest: true,
+                QuestId: 393,
+                StageId: 4,
+                CombatElapsedSec: 90f,
+                IsCombatFrozen: false,
+                QuestDeaths: 0,
+                QuestMaxDeaths: 3,
+                Members:
+                [
+                    new RawPartyMemberState("SteamP", Weapon.Longsword, 4000, 0, false, true, 0f, 80f, Platform: PlayerPlatform.Steam),
+                    new RawPartyMemberState("PsP", Weapon.Bow, 3500, 1, false, false, 0f, 80f, Platform: PlayerPlatform.PlayStation),
+                    new RawPartyMemberState("XboxP", Weapon.ChargeBlade, 3000, 2, false, false, 0f, 80f, Platform: PlayerPlatform.Xbox),
+                    new RawPartyMemberState("UnknownP", Weapon.Lance, 2500, 3, false, false, 0f, 80f, Platform: PlayerPlatform.Unknown),
+                    new RawPartyMemberState("Olivia", Weapon.Hammer, 1500, 4, true, false, 0f, 80f, Platform: PlayerPlatform.Steam)
+                ]),
+            TimestampMs: 3000);
+
+        SyncWireEnvelope env = SyncProtocol.BuildStateEnvelopeWithinLimit(seq: 10, ts: 3000, raw);
+        byte[] bytes = SyncProtocol.Serialize(env);
+        Assert.IsTrue(SyncProtocol.TryDeserialize(bytes, out SyncWireEnvelope? decoded));
+        RawHuntSnapshot roundTripped = SyncProtocol.FromDto(decoded!.State!, receivedAtMs: 3050);
+        Assert.AreEqual(PlayerPlatform.Steam, roundTripped.Party.Members[0].Platform);
+        Assert.AreEqual(PlayerPlatform.PlayStation, roundTripped.Party.Members[1].Platform);
+        Assert.AreEqual(PlayerPlatform.Xbox, roundTripped.Party.Members[2].Platform);
+        Assert.AreEqual(PlayerPlatform.Unknown, roundTripped.Party.Members[3].Platform);
+        Assert.AreEqual(PlayerPlatform.Unknown, roundTripped.Party.Members[4].Platform, "NPC platform must be stripped to Unknown.");
+
+        const string invalidPfJson = """{"t":"state","seq":11,"ts":3100,"s":{"hz":true,"iq":true,"qid":393,"stg":4,"p":{"el":50,"mem":[{"n":"BadPf","w":1,"dmg":1000,"s":0,"pf":99},{"n":"Legacy","w":2,"dmg":800,"s":1}]}}}""";
+        Assert.IsTrue(SyncProtocol.TryDeserialize(System.Text.Encoding.UTF8.GetBytes(invalidPfJson), out SyncWireEnvelope? legacyDecoded));
+        RawHuntSnapshot legacySnap = SyncProtocol.FromDto(legacyDecoded!.State!, receivedAtMs: 3150);
+        Assert.AreEqual(PlayerPlatform.Unknown, legacySnap.Party.Members[0].Platform);
+        Assert.AreEqual(PlayerPlatform.Unknown, legacySnap.Party.Members[1].Platform);
+
+        // 5. Labels, VectorIconAtlas keys, and Direct2D path geometry parsing for all 3 platform icons
+        Assert.AreEqual("PC", DamageWidgetRenderer.GetPlatformLabel(PlayerPlatform.Steam));
+        Assert.AreEqual("PS5", DamageWidgetRenderer.GetPlatformLabel(PlayerPlatform.PlayStation));
+        Assert.AreEqual("XBOX", DamageWidgetRenderer.GetPlatformLabel(PlayerPlatform.Xbox));
+        Assert.AreEqual(string.Empty, DamageWidgetRenderer.GetPlatformLabel(PlayerPlatform.Unknown));
+
+        Assert.AreEqual("ICON_PLATFORM_STEAM", VectorIconAtlas.GetPlatformIconId(PlayerPlatform.Steam));
+        Assert.AreEqual("ICON_PLATFORM_PLAYSTATION", VectorIconAtlas.GetPlatformIconId(PlayerPlatform.PlayStation));
+        Assert.AreEqual("ICON_PLATFORM_XBOX", VectorIconAtlas.GetPlatformIconId(PlayerPlatform.Xbox));
+        Assert.IsNull(VectorIconAtlas.GetPlatformIconId(PlayerPlatform.Unknown));
+
+        string iconsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Assets", "LiteIcons.xml");
+        Assert.IsTrue(File.Exists(iconsPath));
+        var xml = new System.Xml.XmlDocument();
+        xml.Load(iconsPath);
+        using Vortice.Direct2D1.ID2D1Factory1 factory = Vortice.Direct2D1.D2D1.D2D1CreateFactory<Vortice.Direct2D1.ID2D1Factory1>();
+        foreach (string iconId in new[] { "ICON_PLATFORM_STEAM", "ICON_PLATFORM_PLAYSTATION", "ICON_PLATFORM_XBOX" })
+        {
+            System.Xml.XmlNodeList? paths = xml.SelectNodes($"/LiteIcons/Icon[@Id='{iconId}']/Path");
+            Assert.IsNotNull(paths);
+            Assert.IsTrue(paths.Count > 0, $"Icon {iconId} must define at least one Path.");
+            foreach (System.Xml.XmlNode pathNode in paths)
+            {
+                string data = pathNode.Attributes?["Data"]?.Value ?? string.Empty;
+                using Vortice.Direct2D1.ID2D1PathGeometry? geom = VectorIconAtlas.BuildPathGeometry(factory, data);
+                Assert.IsNotNull(geom, $"Failed to parse Direct2D path geometry for {iconId}.");
+                Vortice.RawRectF bounds = geom.GetBounds();
+                Assert.IsTrue(bounds.Right > bounds.Left && bounds.Bottom > bounds.Top, $"Geometry bounds for {iconId} must be non-empty.");
+            }
+        }
+
+        // 6. Localization keys resolve cleanly in ES and EN
+        string[] keys =
+        [
+            "SETTINGS_PLATFORM_SEC",
+            "PLATFORM_MODE_HIDDEN",
+            "PLATFORM_MODE_ICON",
+            "PLATFORM_MODE_LABEL",
+            "PLATFORM_MODE_BOTH",
+            "TIP_PLT_HIDDEN_T",
+            "TIP_PLT_HIDDEN_B",
+            "TIP_PLT_ICON_T",
+            "TIP_PLT_ICON_B",
+            "TIP_PLT_LABEL_T",
+            "TIP_PLT_LABEL_B",
+            "TIP_PLT_BOTH_T",
+            "TIP_PLT_BOTH_B"
+        ];
+        var esRepo = new LiteLocalizationRepository("es-mx.xml", GetLanguagesDir());
+        var enRepo = new LiteLocalizationRepository("en-us.xml", GetLanguagesDir());
+        foreach (string key in keys)
+        {
+            Assert.AreNotEqual(key, esRepo.UiText(key), $"Missing ES localization for '{key}'.");
+            Assert.AreNotEqual(key, enRepo.UiText(key), $"Missing EN localization for '{key}'.");
         }
     }
 }

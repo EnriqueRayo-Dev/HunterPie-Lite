@@ -67,7 +67,8 @@ public sealed record RawPartyMemberState(
     float FirstHitOffsetSec,
     float ActiveCombatSec,
     int HunterRank = 0,
-    int? Affinity = null);
+    int? Affinity = null,
+    PlayerPlatform Platform = PlayerPlatform.Unknown);
 
 /// <summary>
 /// Unlocalized raw party/quest combat state.

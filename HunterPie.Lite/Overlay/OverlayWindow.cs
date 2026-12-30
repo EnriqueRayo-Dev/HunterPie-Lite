@@ -41,6 +41,7 @@ public sealed class OverlayWindow : IDisposable
     private readonly ILogger _logger = LoggerFactory.Create();
     private readonly LiteConfig _config;
     private readonly LiteLocalizationRepository _localization;
+    private readonly OverlayMpoExperimentMode _mpoExperimentMode;
     private readonly WidgetLayoutManager _layout;
     private readonly DesignSettingsPanel _settingsPanel;
     private readonly ArkveldEasterEgg _arkveldEasterEgg = new();
@@ -86,10 +87,14 @@ public sealed class OverlayWindow : IDisposable
     public event Action<uint, nint>? TrayMessageReceived;
     public event Action<int>? MenuCommandReceived;
 
-    public OverlayWindow(LiteConfig config, LiteLocalizationRepository localization)
+    public OverlayWindow(
+        LiteConfig config,
+        LiteLocalizationRepository localization,
+        OverlayMpoExperimentMode mpoExperimentMode = OverlayMpoExperimentMode.Default)
     {
         _config = config;
         _localization = localization;
+        _mpoExperimentMode = mpoExperimentMode;
         _layout = new WidgetLayoutManager(config);
         _settingsPanel = new DesignSettingsPanel(config, localization);
         _settingsPanel.ConfigureEasterEgg(
@@ -300,6 +305,7 @@ public sealed class OverlayWindow : IDisposable
             lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
             hInstance = hInstance,
             hCursor = Win32.LoadCursorW(IntPtr.Zero, Win32.IDC_ARROW),
+            hbrBackground = _mpoExperimentMode.UseStaticGdiOnly() ? Win32.GetStockObject(Win32.DKGRAY_BRUSH) : IntPtr.Zero,
             lpszClassName = className
         };
 
@@ -309,12 +315,19 @@ public sealed class OverlayWindow : IDisposable
         _currentBounds = _monitors.Count > 0 ? _monitors[0].Bounds : Win32.GetPrimaryMonitorRect();
         _uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = _currentBounds.Width, Bottom = _currentBounds.Height };
 
-        uint exStyle = Win32.WS_EX_NOREDIRECTIONBITMAP
-            | Win32.WS_EX_TOPMOST
+        uint exStyle = Win32.WS_EX_TOPMOST
             | Win32.WS_EX_TOOLWINDOW
-            | Win32.WS_EX_NOACTIVATE
-            | Win32.WS_EX_LAYERED
-            | Win32.WS_EX_TRANSPARENT;
+            | Win32.WS_EX_NOACTIVATE;
+
+        if (_mpoExperimentMode.UseNoRedirectionBitmap())
+            exStyle |= Win32.WS_EX_NOREDIRECTIONBITMAP;
+        if (_mpoExperimentMode.UseLayeredStyle())
+            exStyle |= Win32.WS_EX_LAYERED;
+        if (!_mpoExperimentMode.UseHwndSwapChain() && !_mpoExperimentMode.UseStaticGdiOnly())
+            exStyle |= Win32.WS_EX_TRANSPARENT;
+
+        if (_mpoExperimentMode != OverlayMpoExperimentMode.Default)
+            _logger.Info($"Creating overlay HWND (mode={_mpoExperimentMode.ToCliName()}, exStyle=0x{exStyle:X8})");
 
         _hwnd = Win32.CreateWindowExW(
             dwExStyle: exStyle,
@@ -334,8 +347,16 @@ public sealed class OverlayWindow : IDisposable
         if (_hwnd == IntPtr.Zero)
             throw new InvalidOperationException($"Failed to create overlay window (Win32 error {Marshal.GetLastWin32Error()}).");
 
-        uint dpi = Win32.GetDpiForWindow(_hwnd);
-        _surface = new DirectCompositionSurface(_hwnd, _currentBounds.Width, _currentBounds.Height, dpi == 0 ? 96f : dpi);
+        if (_mpoExperimentMode.UseStaticGdiOnly())
+        {
+            _surface = null;
+            _logger.Info("Overlay Surface: STATIC GDI ONLY (zero D3D11/DXGI/DirectComposition)");
+        }
+        else
+        {
+            uint dpi = Win32.GetDpiForWindow(_hwnd);
+            _surface = new DirectCompositionSurface(_hwnd, _currentBounds.Width, _currentBounds.Height, dpi == 0 ? 96f : dpi, _mpoExperimentMode);
+        }
 
         Win32.SetTimer(_hwnd, BoundsSyncTimerId, 2000, IntPtr.Zero);
     }
@@ -435,10 +456,16 @@ public sealed class OverlayWindow : IDisposable
 
         _isClickThrough = clickThrough;
         long exStyle = Win32.GetWindowLongPtr(_hwnd, Win32.GWL_EXSTYLE).ToInt64();
+        long clickThroughMask = Win32.WS_EX_NOACTIVATE;
+        if (_mpoExperimentMode.UseLayeredStyle())
+            clickThroughMask |= Win32.WS_EX_LAYERED;
+        if (!_mpoExperimentMode.UseHwndSwapChain() && !_mpoExperimentMode.UseStaticGdiOnly())
+            clickThroughMask |= Win32.WS_EX_TRANSPARENT;
+
         if (clickThrough)
-            exStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_NOACTIVATE;
+            exStyle |= clickThroughMask;
         else
-            exStyle &= ~(long)(Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_NOACTIVATE);
+            exStyle &= ~clickThroughMask;
 
         Win32.SetWindowLongPtr(_hwnd, Win32.GWL_EXSTYLE, new nint(exStyle));
         Win32.SetWindowPos(
@@ -450,6 +477,30 @@ public sealed class OverlayWindow : IDisposable
     }
 
     private Win32.RECT ResolveDesiredBounds(bool hasTrackedWindow, Win32.RECT gameRect, out uint desiredDpi, out Win32.RECT uiAnchorPixelRect)
+    {
+        Win32.RECT baseRect = ResolveBaseDesiredBounds(hasTrackedWindow, gameRect, out desiredDpi, out uiAnchorPixelRect);
+        if (_mpoExperimentMode.UseStaticGdiOnly() && !_designMode)
+        {
+            int w = Math.Min(320, baseRect.Width);
+            int h = Math.Min(120, baseRect.Height);
+            int left = baseRect.Left + (baseRect.Width - w) / 2;
+            int top = baseRect.Top + Math.Min(40, Math.Max(0, baseRect.Height - h));
+            uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = w, Bottom = h };
+            return new Win32.RECT { Left = left, Top = top, Right = left + w, Bottom = top + h };
+        }
+        if (_mpoExperimentMode.IsCompactWindow() && !_designMode)
+        {
+            int w = Math.Min(720, baseRect.Width);
+            int h = Math.Min(300, baseRect.Height);
+            int left = baseRect.Left + (baseRect.Width - w) / 2;
+            int top = baseRect.Top + Math.Min(40, Math.Max(0, baseRect.Height - h));
+            uiAnchorPixelRect = new Win32.RECT { Left = 0, Top = 0, Right = w, Bottom = h };
+            return new Win32.RECT { Left = left, Top = top, Right = left + w, Bottom = top + h };
+        }
+        return baseRect;
+    }
+
+    private Win32.RECT ResolveBaseDesiredBounds(bool hasTrackedWindow, Win32.RECT gameRect, out uint desiredDpi, out Win32.RECT uiAnchorPixelRect)
     {
         _monitors = Win32.GetMonitors();
         Win32.DisplayMonitorInfo primary = _monitors.Count > 0
@@ -694,7 +745,10 @@ public sealed class OverlayWindow : IDisposable
         _lastRenderTimestamp = Stopwatch.GetTimestamp();
 
         OverlaySnapshot snap = Volatile.Read(ref _snapshot);
-        _surface.Render((ctx, res, dipW, dipH) => DrawFrame(ctx, res, snap, dipW, dipH));
+        Vortice.RawRect? dirtyPixelRect = _mpoExperimentMode.UseVirtualSurface() && !_designMode
+            ? ComputeWidgetsDirtyPixelRect(snap, _surface.DipWidth, _surface.DipHeight, _surface.Dpi, _surface.PixelWidth, _surface.PixelHeight)
+            : null;
+        _surface.Render((ctx, res, dipW, dipH) => DrawFrame(ctx, res, snap, dipW, dipH), dirtyPixelRect);
 
         // Animate smoothly ONLY while Easter Egg is playing OR at least one visible ailment is almost ready;
         // never re-arm during active drag, and stay completely off when idle (0% idle GPU/CPU).
@@ -737,8 +791,69 @@ public sealed class OverlayWindow : IDisposable
         return false;
     }
 
+    private Vortice.RawRect ComputeWidgetsDirtyPixelRect(
+        OverlaySnapshot snap,
+        float dipW,
+        float dipH,
+        float dpi,
+        int pixelW,
+        int pixelH)
+    {
+        float minX = float.MaxValue;
+        float minY = float.MaxValue;
+        float maxX = float.MinValue;
+        float maxY = float.MinValue;
+
+        void Include(WidgetKind kind, float unscaledW, float unscaledH, int cardCount)
+        {
+            if (unscaledW <= 0f || unscaledH <= 0f)
+                return;
+
+            (float ox, float oy) = _layout.ComputeClampedOrigin(kind, unscaledW, unscaledH, dipW, dipH, cardCount);
+            float scale = _layout.GetPlacement(kind).Scale;
+            minX = Math.Min(minX, ox);
+            minY = Math.Min(minY, oy);
+            maxX = Math.Max(maxX, ox + (unscaledW * scale));
+            maxY = Math.Max(maxY, oy + (unscaledH * scale));
+        }
+
+        if (ShouldShowMonsterWidget(snap))
+        {
+            (float w, float h) = MonsterWidgetRenderer.Measure(snap.Monsters, _config.MonsterOptions, _config.MonsterWidget, false);
+            int cardCount = snap.Monsters.Count == 0 ? 1 : Math.Min(snap.Monsters.Count, 3);
+            Include(WidgetKind.Monsters, w, h, cardCount);
+        }
+
+        if (ShouldShowDamageWidget(snap))
+        {
+            (float w, float h) = DamageWidgetRenderer.Measure(snap.Damage, _config.DamageOptions, _config.DamageWidget, false);
+            Include(WidgetKind.Damage, w, h, 1);
+        }
+
+        if (minX > maxX || minY > maxY)
+        {
+            int fallbackW = Math.Min(64, Math.Max(1, pixelW));
+            int fallbackH = Math.Min(64, Math.Max(1, pixelH));
+            return new Vortice.RawRect(0, 0, fallbackW, fallbackH);
+        }
+
+        float scaleToPx = dpi / 96f;
+        const int padPx = 12;
+        int left = Math.Clamp((int)Math.Floor(minX * scaleToPx) - padPx, 0, Math.Max(0, pixelW - 1));
+        int top = Math.Clamp((int)Math.Floor(minY * scaleToPx) - padPx, 0, Math.Max(0, pixelH - 1));
+        int right = Math.Clamp((int)Math.Ceiling(maxX * scaleToPx) + padPx, left + 1, Math.Max(left + 1, pixelW));
+        int bottom = Math.Clamp((int)Math.Ceiling(maxY * scaleToPx) + padPx, top + 1, Math.Max(top + 1, pixelH));
+        return new Vortice.RawRect(left, top, right, bottom);
+    }
+
     private void DrawFrame(ID2D1DeviceContext ctx, RenderResources res, OverlaySnapshot snap, float dipW, float dipH)
     {
+        if (_mpoExperimentMode.IsCompactWindow() && !_designMode)
+        {
+            DrawCompactExperimentFrame(ctx, res, snap, dipW, dipH);
+            return;
+        }
+
         // In Design Mode, draw a subtle protective veil over the game so misclicks cannot hit game menus/exit
         RectangleF uiAnchor = GetUiAnchorDipRect(dipW, dipH);
         if (_designMode)
@@ -918,6 +1033,109 @@ public sealed class OverlayWindow : IDisposable
         }
     }
 
+    private void DrawCompactExperimentFrame(ID2D1DeviceContext ctx, RenderResources res, OverlaySnapshot snap, float dipW, float dipH)
+    {
+        SyncStatusSnapshot? badgeStatus = _config.Sync.ShowSyncBadge ? Volatile.Read(ref _syncStatus) : null;
+        float availW = Math.Max(40f, dipW - 16f);
+        float availH = Math.Max(30f, dipH - 16f);
+
+        if (ShouldShowMonsterWidget(snap))
+        {
+            (float w, float h) = MonsterWidgetRenderer.Measure(snap.Monsters, _config.MonsterOptions, _config.MonsterWidget, false);
+            if (w > 0f && h > 0f)
+            {
+                float fitScale = Math.Max(0.45f, Math.Min(_config.MonsterWidget.Scale, Math.Min(availW / w, availH / h)));
+                DrawWidgetFitted(ctx, _config.MonsterWidget, 8f, 8f, fitScale, w, h, () =>
+                {
+                    MonsterWidgetRenderer.Draw(
+                        ctx,
+                        res,
+                        _localization,
+                        snap.Monsters,
+                        _config.MonsterOptions,
+                        _config.MonsterWidget,
+                        false,
+                        false,
+                        WidgetDragMode.None,
+                        true,
+                        _config.ShowDecimals,
+                        badgeStatus
+                    );
+                });
+                _layout.ClearBounds(WidgetKind.Damage);
+                return;
+            }
+        }
+
+        if (ShouldShowDamageWidget(snap))
+        {
+            (float w, float h) = DamageWidgetRenderer.Measure(snap.Damage, _config.DamageOptions, _config.DamageWidget, false);
+            if (w > 0f && h > 0f)
+            {
+                float fitScale = Math.Max(0.45f, Math.Min(_config.DamageWidget.Scale, Math.Min(availW / w, availH / h)));
+                DrawWidgetFitted(ctx, _config.DamageWidget, 8f, 8f, fitScale, w, h, () =>
+                {
+                    DamageWidgetRenderer.Draw(
+                        ctx,
+                        res,
+                        _localization,
+                        snap.Damage,
+                        _config.DamageOptions,
+                        _config.DamageWidget,
+                        false,
+                        false,
+                        WidgetDragMode.None,
+                        true,
+                        _config.ShowDecimals,
+                        badgeStatus
+                    );
+                });
+                _layout.ClearBounds(WidgetKind.Monsters);
+                return;
+            }
+        }
+
+        _layout.ClearBounds(WidgetKind.Monsters);
+        _layout.ClearBounds(WidgetKind.Damage);
+    }
+
+    private static void DrawWidgetFitted(
+        ID2D1DeviceContext ctx,
+        WidgetPlacement placement,
+        float originX,
+        float originY,
+        float fitScale,
+        float unscaledW,
+        float unscaledH,
+        Action draw)
+    {
+        Matrix3x2 prevTransform = ctx.Transform;
+        ctx.Transform = Matrix3x2.CreateScale(fitScale) * Matrix3x2.CreateTranslation(originX, originY);
+
+        bool useLayer = placement.Opacity < 0.995f;
+        if (useLayer)
+        {
+            var layerParams = new LayerParameters
+            {
+                ContentBounds = new Vortice.RawRectF(-6f, -4f, unscaledW + 6f, unscaledH + 4f),
+                GeometricMask = null,
+                MaskAntialiasMode = AntialiasMode.PerPrimitive,
+                MaskTransform = Matrix3x2.Identity,
+                Opacity = placement.Opacity,
+                OpacityBrush = null,
+                LayerOptions = LayerOptions.None
+            };
+            ctx.PushLayer(layerParams, null);
+        }
+
+        draw();
+
+        if (useLayer)
+            ctx.PopLayer();
+
+        ctx.Transform = prevTransform;
+    }
+
     private static void DrawWidgetTransformed(
         ID2D1DeviceContext ctx,
         WidgetPlacement placement,
@@ -967,8 +1185,11 @@ public sealed class OverlayWindow : IDisposable
     {
         switch (msg)
         {
-            case Win32.WM_ERASEBKGND:
+            case Win32.WM_ERASEBKGND when !_mpoExperimentMode.UseStaticGdiOnly():
                 return 1;
+
+            case Win32.WM_NCHITTEST when _isClickThrough && !_designMode && !_mpoExperimentMode.UseLayeredStyle():
+                return Win32.HTTRANSPARENT;
 
             case Win32.WM_OVERLAY_DIRTY:
                 UpdateVisibilityAndBounds();

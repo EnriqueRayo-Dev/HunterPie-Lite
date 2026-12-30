@@ -80,10 +80,10 @@ public sealed class DemoDataGenerator
 
         var members = new List<RawPartyMemberState>
         {
-            new(localName, Weapon.Longsword, d1, 0, false, true, 0f, fightSeconds * 0.90f, HunterRank: 142, Affinity: 65),
-            new("Elena_BowMaster", Weapon.Bow, d2, 1, false, false, 0f, fightSeconds * 0.85f, HunterRank: 98, Affinity: 100),
-            new("Kaito", Weapon.ChargeBlade, d3, 2, false, false, 0f, fightSeconds * 0.80f, HunterRank: 64, Affinity: -15),
-            new("Olivia", Weapon.Hammer, d4, 3, true, false, 0f, fightSeconds * 0.92f, HunterRank: 0, Affinity: null)
+            new(localName, Weapon.Longsword, d1, 0, false, true, 0f, fightSeconds * 0.90f, HunterRank: 142, Affinity: 65, Platform: PlayerPlatform.Steam),
+            new("Elena_BowMaster", Weapon.Bow, d2, 1, false, false, 0f, fightSeconds * 0.85f, HunterRank: 98, Affinity: 100, Platform: PlayerPlatform.PlayStation),
+            new("Kaito", Weapon.ChargeBlade, d3, 2, false, false, 0f, fightSeconds * 0.80f, HunterRank: 64, Affinity: -15, Platform: PlayerPlatform.Xbox),
+            new("Olivia", Weapon.Hammer, d4, 3, true, false, 0f, fightSeconds * 0.92f, HunterRank: 0, Affinity: null, Platform: PlayerPlatform.Unknown)
         };
 
         localContext = new LocalClientContext(

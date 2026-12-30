@@ -162,6 +162,9 @@ internal static class Win32
     public static readonly nint IDC_SIZEWE = new(32644);
     public static readonly nint IDC_SIZEALL = new(32646);
 
+    // GDI stock objects
+    public const int DKGRAY_BRUSH = 3;
+
     // SystemMetrics
     public const int SM_CXSCREEN = 0;
     public const int SM_CYSCREEN = 1;
@@ -278,6 +281,9 @@ internal static class Win32
         public Guid guidItem;
         public nint hBalloonIcon;
     }
+
+    [DllImport("gdi32.dll")]
+    public static extern nint GetStockObject(int i);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     public static extern nint GetModuleHandleW(string? lpModuleName);

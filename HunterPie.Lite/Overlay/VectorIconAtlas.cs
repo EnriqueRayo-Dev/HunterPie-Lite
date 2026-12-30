@@ -94,6 +94,20 @@ public sealed class VectorIconAtlas : IDisposable
         return key is not null && DrawIcon(ctx, key, x, y, size);
     }
 
+    public bool DrawPlatform(ID2D1DeviceContext ctx, PlayerPlatform platform, float x, float y, float size)
+    {
+        string? key = GetPlatformIconId(platform);
+        return key is not null && DrawIcon(ctx, key, x, y, size);
+    }
+
+    public static string? GetPlatformIconId(PlayerPlatform platform) => platform switch
+    {
+        PlayerPlatform.Steam => "ICON_PLATFORM_STEAM",
+        PlayerPlatform.PlayStation => "ICON_PLATFORM_PLAYSTATION",
+        PlayerPlatform.Xbox => "ICON_PLATFORM_XBOX",
+        _ => null
+    };
+
     public static string? GetWeaponIconId(Weapon weapon) => weapon switch
     {
         Weapon.Greatsword => "ICON_GREATSWORD",

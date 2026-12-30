@@ -14,5 +14,6 @@ public struct UpdatePartyMember
     public required float Damage;
     public required int HunterRank;
     public bool IsNpc;
+    public PlayerPlatform Platform;
     public UpdatePlayerStatus Status;
 }

@@ -14,6 +14,7 @@ public interface IPartyMember
     public int Slot { get; }
     public bool IsMyself { get; }
     public MemberType Type { get; }
+    public PlayerPlatform Platform => PlayerPlatform.Unknown;
     public IPlayerStatus? Status { get; }
 
     public event EventHandler<IPartyMember> OnDamageDealt;

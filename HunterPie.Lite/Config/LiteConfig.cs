@@ -200,6 +200,18 @@ public enum OpenWorldDamageResetMode
     KeepUntilMapChange
 }
 
+public enum PlatformDisplayMode
+{
+    /// <summary>Do not display player platform indicators (minimalist).</summary>
+    Hidden,
+    /// <summary>Show a compact vector platform icon (Steam / PlayStation / Xbox).</summary>
+    Icon,
+    /// <summary>Show a compact colored text pill (PC / PS5 / XBOX).</summary>
+    Label,
+    /// <summary>Show a compact pill combining vector icon and text label.</summary>
+    IconAndLabel
+}
+
 public sealed class DamageWidgetOptions
 {
     public DpsTimerMode TimerMode { get; set; } = DpsTimerMode.FirstHitToDeath;
@@ -212,6 +224,7 @@ public sealed class DamageWidgetOptions
     public bool ShowAffinity { get; set; } = true;
     public bool ShowNpcMembers { get; set; } = true;
     public bool ShowOnlyDuringCombat { get; set; } = false;
+    public PlatformDisplayMode PlatformDisplay { get; set; } = PlatformDisplayMode.Icon;
 }
 
 public enum SyncMode
@@ -486,6 +499,8 @@ public sealed class LiteConfig
         DamageWidget ??= new WidgetPlacement { X = 24f, Y = 320f, Width = WidgetPlacement.DefaultDamageWidth };
         MonsterOptions ??= new MonsterWidgetOptions();
         DamageOptions ??= new DamageWidgetOptions();
+        if (!Enum.IsDefined(DamageOptions.PlatformDisplay))
+            DamageOptions.PlatformDisplay = PlatformDisplayMode.Icon;
         (Sync ??= new SyncOptions()).Sanitize();
         (Updates ??= new UpdateOptions()).Sanitize();
 

@@ -1,5 +1,7 @@
 ﻿using HunterPie.Core.Address.Map.Internal;
 using HunterPie.Core.Observability.Logging;
+using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 
@@ -42,9 +44,26 @@ public static class AddressMap
 
     public static T Get<T>(string key) => _parser.Get<T>(key);
 
+    public static bool TryGet<T>(string key, out T value)
+    {
+        if (_parser is not null
+            && _parser.Items.TryGetValue(typeof(T), out Dictionary<string, object>? bucket)
+            && bucket.TryGetValue(key, out object? raw)
+            && raw is T typed)
+        {
+            value = typed;
+            return true;
+        }
+
+        value = default!;
+        return false;
+    }
+
     public static nint GetAbsolute(string key) => _parser.Get<nint>("BASE") + _parser.Get<nint>(key);
 
     public static void Add<T>(string key, T value) => _parser.Add(key, value);
 
     public static int[] GetOffsets(string key) => Get<int[]>(key);
+
+    public static int[]? TryGetOffsets(string key) => TryGet(key, out int[] offsets) ? offsets : null;
 }

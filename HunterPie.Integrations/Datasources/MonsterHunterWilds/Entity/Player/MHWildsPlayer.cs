@@ -15,6 +15,7 @@ using HunterPie.Core.Game.Entity.Player.Vitals;
 using HunterPie.Core.Game.Enums;
 using HunterPie.Core.Game.Events;
 using HunterPie.Core.Game.Services;
+using HunterPie.Core.Observability.Logging;
 using HunterPie.Core.Scan.Service;
 using HunterPie.Core.Utils;
 using HunterPie.Integrations.Datasources.Common.Entity.Player;
@@ -51,6 +52,9 @@ public sealed class MHWildsPlayer(
     ILocalizationRepository localizationRepository) : CommonPlayer(process, scanService)
 {
     private const int MAX_DAMAGE_HISTORY_SIZE = 100;
+    private static readonly int[] DefaultMemberPlatformOffsets = [0x10, 0x90];
+    private readonly ILogger _logger = LoggerFactory.Create();
+    private bool _hasLoggedPlatformDiag;
     /// <summary>When true (set by HunterPie.Lite), skips per-member affinity/raw/elemental decryptions unused by Lite widgets.</summary>
     internal static bool SkipPartyMemberStatusReads { get; set; }
     /// <summary>When true (set by HunterPie.Lite), reads only CurrentCriticalRate (Affinity) per party member, skipping unused raw/elemental attack reads.</summary>
@@ -322,6 +326,7 @@ public sealed class MHWildsPlayer(
             address: AddressMap.GetAbsolute("Game::NetworkManager"),
             offsets: AddressMap.GetOffsets("Network::Party")
         );
+        int[] platformOffsets = AddressMap.TryGetOffsets("Network::Party::Member::Platform") ?? DefaultMemberPlatformOffsets;
 
         var membersData = new UpdatePartyMember[membersCount];
         for (int i = 0; i < membersCount; i++)
@@ -360,6 +365,38 @@ public sealed class MHWildsPlayer(
             Task<float> damageDefer = GetDamageByPlayerAsync(playerBase.BasePointer, realPartyIndex);
 
             bool isMyself = playerIndex == 0;
+            nint memberSlotAddress = networkPartyMemberArray.IsNullPointer()
+                ? IntPtr.Zero
+                : networkPartyMemberArray + (realPartyIndex * sizeof(long));
+            int hunterRank = isMyself
+                ? HighRank
+                : (memberSlotAddress.IsNullPointer()
+                    ? 0
+                    : await Memory.DerefAsync<int>(
+                        address: memberSlotAddress,
+                        offsets: AddressMap.GetOffsets("Network::Party::Member::HunterRank")
+                    ));
+
+            PlayerPlatform platform;
+            if (isMyself)
+            {
+                platform = PlayerPlatform.Steam;
+                if (!_hasLoggedPlatformDiag && !memberSlotAddress.IsNullPointer())
+                    await LogPlatformDiagnosticOnceAsync(memberSlotAddress, platformOffsets, HighRank);
+            }
+            else
+            {
+                byte rawPlatform = memberSlotAddress.IsNullPointer()
+                    ? (byte)0
+                    : await Memory.DerefAsync<byte>(
+                        address: memberSlotAddress,
+                        offsets: platformOffsets
+                    );
+                platform = MapWildsPlatformId(rawPlatform);
+                if (!_hasLoggedPlatformDiag && !memberSlotAddress.IsNullPointer() && hunterRank > 0)
+                    await LogPlatformDiagnosticOnceAsync(memberSlotAddress, platformOffsets, hunterRank);
+            }
+
             var data = new UpdatePartyMember
             {
                 IsValid = true,
@@ -369,12 +406,8 @@ public sealed class MHWildsPlayer(
                 Name = name,
                 Weapon = isMyself ? Weapon.Id : await GetPlayerWeaponAsync(playerBase.BasePointer),
                 Damage = await damageDefer,
-                HunterRank = isMyself
-                    ? HighRank
-                    : await Memory.DerefAsync<int>(
-                        address: networkPartyMemberArray + (realPartyIndex * sizeof(long)),
-                        offsets: AddressMap.GetOffsets("Network::Party::Member::HunterRank")
-                    ),
+                HunterRank = hunterRank,
+                Platform = platform,
                 Status = SkipPartyMemberStatusReads
                     ? new UpdatePlayerStatus { Affinity = double.NaN, RawDamage = 0, ElementalDamage = 0 }
                     : (ReadPartyMemberAffinityOnly
@@ -397,6 +430,36 @@ public sealed class MHWildsPlayer(
         });
 
         membersData.ForEach(_party.Update);
+    }
+
+    public static PlayerPlatform MapWildsPlatformId(byte rawPlatformId) => rawPlatformId switch
+    {
+        5 => PlayerPlatform.Steam,
+        1 or 2 => PlayerPlatform.PlayStation,
+        3 or 4 => PlayerPlatform.Xbox,
+        _ => PlayerPlatform.Unknown
+    };
+
+    private async Task LogPlatformDiagnosticOnceAsync(nint memberSlotAddr, int[] platformOffsets, int expectedHr)
+    {
+        if (_hasLoggedPlatformDiag || platformOffsets.Length == 0)
+            return;
+
+        nint paramPtr = await Memory.DerefAsync<nint>(memberSlotAddr, [platformOffsets[0]]);
+        if (paramPtr.IsNullPointer())
+            return;
+
+        int hrAt78 = await Memory.ReadAsync<int>(paramPtr + 0x78);
+        if (hrAt78 <= 0 || (expectedHr > 0 && hrAt78 != expectedHr))
+            return;
+
+        byte[] tail = await MHWildsExtensions.ReadArraySafeAsync<byte>(Memory, paramPtr + 0x80, 0x18);
+        if (tail is not { Length: >= 0x18 })
+            return;
+
+        byte rawAtConfigured = await Memory.ReadAsync<byte>(paramPtr + platformOffsets[^1]);
+        _hasLoggedPlatformDiag = true;
+        _logger.Info($"[PlatformDiag] Net_UserParam hr@0x78={hrAt78} raw@0x{platformOffsets[^1]:X2}={rawAtConfigured} tail[0x80..0x97]={BitConverter.ToString(tail)}");
     }
 
     private async Task<UpdatePlayerStatus> GetPlayerStatusAsync(nint address)

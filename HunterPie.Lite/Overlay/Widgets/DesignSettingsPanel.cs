@@ -1999,6 +1999,27 @@ public sealed class DesignSettingsPanel
             _config.DamageOptions.ShowOnlyDuringCombat = !_config.DamageOptions.ShowOnlyDuringCombat;
             _config.Save();
         }, "TIP_ONLY_COMBAT_T", "TIP_ONLY_COMBAT_B");
+        cy += RowH + 6f;
+
+        DrawSectionHeader(ctx, res, x, cy, w, _loc.UiText("SETTINGS_PLATFORM_SEC"));
+        cy += SectionHeaderH + 3f;
+
+        (PlatformDisplayMode mode, string labelKey, string tipT, string tipB)[] platItems =
+        [
+            (PlatformDisplayMode.Hidden, "PLATFORM_MODE_HIDDEN", "TIP_PLT_HIDDEN_T", "TIP_PLT_HIDDEN_B"),
+            (PlatformDisplayMode.Icon, "PLATFORM_MODE_ICON", "TIP_PLT_ICON_T", "TIP_PLT_ICON_B"),
+            (PlatformDisplayMode.Label, "PLATFORM_MODE_LABEL", "TIP_PLT_LABEL_T", "TIP_PLT_LABEL_B"),
+            (PlatformDisplayMode.IconAndLabel, "PLATFORM_MODE_BOTH", "TIP_PLT_BOTH_T", "TIP_PLT_BOTH_B")
+        ];
+        DrawSegmentedRow(ctx, res, x, cy, w, "DPLT_", platItems.Length,
+            i => _loc.UiText(platItems[i].labelKey),
+            i => _config.DamageOptions.PlatformDisplay == platItems[i].mode,
+            i =>
+            {
+                _config.DamageOptions.PlatformDisplay = platItems[i].mode;
+                _config.Save();
+            },
+            i => (platItems[i].tipT, platItems[i].tipB));
     }
 
     private void DrawGeneralTab(ID2D1DeviceContext ctx, RenderResources res, float x, float cy, float w)

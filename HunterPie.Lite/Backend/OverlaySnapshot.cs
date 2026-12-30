@@ -125,7 +125,8 @@ public sealed record PartyMemberSnapshot(
     bool IsMyself,
     bool IsNpc,
     int HunterRank = 0,
-    int? Affinity = null);
+    int? Affinity = null,
+    PlayerPlatform Platform = PlayerPlatform.Unknown);
 
 public sealed record DamageSnapshot(
     int TotalDamage,

@@ -54,6 +54,8 @@ public sealed class MHWildsPartyMember : CommonPartyMember, IUpdatable<UpdatePar
 
     public override MemberType Type { get; protected set; }
 
+    public override PlayerPlatform Platform { get; protected set; } = PlayerPlatform.Unknown;
+
     private readonly MHWildsPlayerStatus _status = new();
     public override IPlayerStatus Status => _status;
 
@@ -68,6 +70,7 @@ public sealed class MHWildsPartyMember : CommonPartyMember, IUpdatable<UpdatePar
         Slot = data.Index;
         IsMyself = data.IsMyself;
         MasterRank = data.HunterRank;
+        Platform = data.IsNpc ? PlayerPlatform.Unknown : data.Platform;
 
         if (data.IsNpc)
             return;

@@ -1131,7 +1131,8 @@ public sealed class WildsBackendHost : IDisposable
                 FirstHitOffsetSec: firstHitOffsetSec,
                 ActiveCombatSec: activeCombatSec,
                 HunterRank: hunterRank,
-                Affinity: ExtractMemberAffinity(m, isNpc)
+                Affinity: ExtractMemberAffinity(m, isNpc),
+                Platform: isNpc ? PlayerPlatform.Unknown : m.Platform
             ));
         }
 
@@ -1191,7 +1192,8 @@ public sealed class WildsBackendHost : IDisposable
                 FirstHitOffsetSec: 0f,
                 ActiveCombatSec: 1f,
                 HunterRank: hunterRank,
-                Affinity: ExtractMemberAffinity(m, isNpc)
+                Affinity: ExtractMemberAffinity(m, isNpc),
+                Platform: isNpc ? PlayerPlatform.Unknown : m.Platform
             ));
         }
 
@@ -1269,6 +1271,7 @@ public sealed class WildsBackendHost : IDisposable
             hc.Add(m.IsNpc);
             hc.Add(m.HunterRank);
             hc.Add(m.Affinity);
+            hc.Add(m.Platform);
             hc.Add((int)(m.Dps * 10f));
         }
 

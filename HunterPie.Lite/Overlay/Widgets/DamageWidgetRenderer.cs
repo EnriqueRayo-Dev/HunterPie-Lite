@@ -153,14 +153,32 @@ public static class DamageWidgetRenderer
             loc.IsSpanish ? "Cazador 1" : "Hunter 1",
             Core.Game.Enums.Weapon.Longsword,
             loc.LocalizeWeapon(Core.Game.Enums.Weapon.Longsword),
-            42650, 131.6f, 0.58f, 0, true, false, HunterRank: 142, Affinity: 65);
+            42650, 131.6f, 0.58f, 0, true, false, HunterRank: 142, Affinity: 65,
+            Platform: Core.Game.Enums.PlayerPlatform.Steam);
         var sample2 = new PartyMemberSnapshot(
             loc.IsSpanish ? "Cazador 2" : "Hunter 2",
             Core.Game.Enums.Weapon.Bow,
             loc.LocalizeWeapon(Core.Game.Enums.Weapon.Bow),
-            30890, 95.3f, 0.42f, 1, false, false, HunterRank: 87, Affinity: 35);
+            30890, 95.3f, 0.42f, 1, false, false, HunterRank: 87, Affinity: 35,
+            Platform: Core.Game.Enums.PlayerPlatform.PlayStation);
         return new DamageSnapshot(73540, 324f, 0, 3, [sample1, sample2]);
     }
+
+    internal static string GetPlatformLabel(Core.Game.Enums.PlayerPlatform platform) => platform switch
+    {
+        Core.Game.Enums.PlayerPlatform.Steam => "PC",
+        Core.Game.Enums.PlayerPlatform.PlayStation => "PS5",
+        Core.Game.Enums.PlayerPlatform.Xbox => "XBOX",
+        _ => string.Empty
+    };
+
+    private static ID2D1SolidColorBrush GetPlatformBrush(RenderResources res, Core.Game.Enums.PlayerPlatform platform) => platform switch
+    {
+        Core.Game.Enums.PlayerPlatform.Steam => res.PlatformSteam,
+        Core.Game.Enums.PlayerPlatform.PlayStation => res.PlatformPlayStation,
+        Core.Game.Enums.PlayerPlatform.Xbox => res.PlatformXbox,
+        _ => res.TextSecondary
+    };
 
     private static void DrawMemberRow(
         ID2D1DeviceContext ctx,
@@ -196,12 +214,60 @@ public static class DamageWidgetRenderer
         float textX = Padding + iconColW;
         float textW = innerW - iconColW;
 
-        // --- Line 1: Player Name [+ Weapon] (left) | [RC/HR Pill] | Contribution % (right, fixed non-overlapping columns) ---
+        // --- Line 1: [Platform] Player Name [+ Weapon] (left) | [RC/HR Pill] | Contribution % (right, fixed non-overlapping columns) ---
         float pctColW = options.ShowPercentage ? 58f : 0f;
         bool showHr = options.ShowHunterRank && !member.IsNpc && member.HunterRank > 0;
         float hrColW = showHr ? 48f : 0f;
         float reservedRight = pctColW + (pctColW > 0f && hrColW > 0f ? 4f : 0f) + hrColW;
-        float nameColW = Math.Max(40f, textW - reservedRight - (reservedRight > 0f ? 6f : 0f));
+
+        bool showPlatform = options.PlatformDisplay != PlatformDisplayMode.Hidden
+            && !member.IsNpc
+            && member.Platform != Core.Game.Enums.PlayerPlatform.Unknown;
+        float platformColW = 0f;
+        if (showPlatform)
+        {
+            ID2D1SolidColorBrush platBrush = GetPlatformBrush(res, member.Platform);
+            string platLabel = GetPlatformLabel(member.Platform);
+            switch (options.PlatformDisplay)
+            {
+                case PlatformDisplayMode.Icon:
+                    if (res.Icons.DrawPlatform(ctx, member.Platform, textX, y + 2.2f, 13.5f))
+                        platformColW = 18f;
+                    break;
+
+                case PlatformDisplayMode.Label:
+                    var lblRect = new RoundedRectangle(new RectangleF(textX, y + 1.5f, 34f, 15f), 3.5f, 3.5f);
+                    ctx.FillRoundedRectangle(lblRect, res.TrackBg);
+                    ctx.DrawRoundedRectangle(lblRect, platBrush, 0.8f);
+                    ctx.DrawText(
+                        platLabel,
+                        res.BadgeFont,
+                        new Rect(textX, y + 1.5f, 34f, 15f),
+                        platBrush,
+                        DrawTextOptions.Clip
+                    );
+                    platformColW = 39f;
+                    break;
+
+                case PlatformDisplayMode.IconAndLabel:
+                    var bothRect = new RoundedRectangle(new RectangleF(textX, y + 1.5f, 48f, 15f), 3.5f, 3.5f);
+                    ctx.FillRoundedRectangle(bothRect, res.TrackBg);
+                    ctx.DrawRoundedRectangle(bothRect, platBrush, 0.8f);
+                    res.Icons.DrawPlatform(ctx, member.Platform, textX + 3f, y + 3.5f, 11f);
+                    ctx.DrawText(
+                        platLabel,
+                        res.BadgeFont,
+                        new Rect(textX + 14.5f, y + 1.5f, 32f, 15f),
+                        platBrush,
+                        DrawTextOptions.Clip
+                    );
+                    platformColW = 53f;
+                    break;
+            }
+        }
+
+        float nameX = textX + platformColW;
+        float nameColW = Math.Max(36f, textW - platformColW - reservedRight - (reservedRight > 0f ? 6f : 0f));
 
         string nameLabel = options.ShowWeapon
             ? $"{member.Name}  [{member.WeaponName}]"
@@ -210,7 +276,7 @@ public static class DamageWidgetRenderer
         ctx.DrawText(
             nameLabel,
             member.IsMyself ? res.SubtitleFont : res.BodyFont,
-            new Rect(textX, y + 1f, nameColW, 16f),
+            new Rect(nameX, y + 1f, nameColW, 16f),
             res.TextPrimary,
             DrawTextOptions.Clip
         );

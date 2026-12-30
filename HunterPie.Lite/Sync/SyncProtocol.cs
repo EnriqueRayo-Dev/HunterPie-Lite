@@ -445,7 +445,8 @@ internal static class SyncProtocol
                 FirstHitOffsetSec = Round1(mem.FirstHitOffsetSec),
                 ActiveCombatSec = Round1(mem.ActiveCombatSec),
                 HunterRank = mem.IsNpc ? 0 : Math.Clamp(mem.HunterRank, 0, 9999),
-                Affinity = mem.IsNpc || !mem.Affinity.HasValue ? null : Math.Clamp(mem.Affinity.Value, -100, 300)
+                Affinity = mem.IsNpc || !mem.Affinity.HasValue ? null : Math.Clamp(mem.Affinity.Value, -100, 300),
+                Platform = mem.IsNpc ? 0 : (int)mem.Platform
             });
         }
 
@@ -600,6 +601,9 @@ internal static class SyncProtocol
                 SyncPartyMemberDto mem = pDto.Members[i];
                 int slot = Math.Clamp(mem.Slot, 0, 7);
                 Weapon weapon = Enum.IsDefined((Weapon)mem.Weapon) ? (Weapon)mem.Weapon : Weapon.None;
+                PlayerPlatform platform = mem.IsNpc
+                    ? PlayerPlatform.Unknown
+                    : (Enum.IsDefined((PlayerPlatform)mem.Platform) ? (PlayerPlatform)mem.Platform : PlayerPlatform.Unknown);
                 members.Add(new RawPartyMemberState(
                     Name: SanitizeText(mem.Name, 32, $"Hunter {slot + 1}"),
                     Weapon: weapon,
@@ -610,7 +614,8 @@ internal static class SyncProtocol
                     FirstHitOffsetSec: SanitizeNonNegative(mem.FirstHitOffsetSec, 86_400f),
                     ActiveCombatSec: SanitizeNonNegative(mem.ActiveCombatSec, 86_400f),
                     HunterRank: mem.IsNpc ? 0 : Math.Clamp(mem.HunterRank, 0, 9999),
-                    Affinity: mem.IsNpc || !mem.Affinity.HasValue ? null : Math.Clamp(mem.Affinity.Value, -100, 300)
+                    Affinity: mem.IsNpc || !mem.Affinity.HasValue ? null : Math.Clamp(mem.Affinity.Value, -100, 300),
+                    Platform: platform
                 ));
             }
         }
@@ -765,6 +770,7 @@ internal sealed class SyncPartyMemberDto
     [JsonPropertyName("act")] public float ActiveCombatSec { get; set; }
     [JsonPropertyName("hr")] public int HunterRank { get; set; }
     [JsonPropertyName("aff")] public int? Affinity { get; set; }
+    [JsonPropertyName("pf")] public int Platform { get; set; }
 }
 
 [JsonSourceGenerationOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault)]

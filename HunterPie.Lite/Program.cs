@@ -42,6 +42,8 @@ internal static class Program
         bool allowMultiInstance = args.Any(a => a.Equals("--allow-multi-instance", StringComparison.OrdinalIgnoreCase));
         bool noUpdate = args.Any(a => a.Equals("--no-update", StringComparison.OrdinalIgnoreCase));
         string? customConfigPath = ParseStringArg(args, "--config");
+        string? mpoExpArg = ParseStringArg(args, "--mpo-exp");
+        bool mpoExpValid = OverlayMpoExperimentModeExtensions.TryParse(mpoExpArg, out OverlayMpoExperimentMode mpoExpMode);
         int autoExitMs = ParseAutoExitMs(args);
         int waitPid = ParsePositiveIntArg(args, "--wait-pid");
 
@@ -91,6 +93,10 @@ internal static class Program
         try
         {
             logger.Info($"Starting HunterPie.Lite v{AppVersion} (strictly read-only DirectComposition + Direct2D overlay for MH Wilds)");
+            if (!mpoExpValid)
+                logger.Warning($"Unknown --mpo-exp value '{mpoExpArg}', falling back to '{mpoExpMode.ToCliName()}'.");
+            if (mpoExpMode != OverlayMpoExperimentMode.Default)
+                logger.Info($"Experimental MPO mode active: {mpoExpMode.ToCliName()}");
 
             LiteConfig config = LiteConfig.Load(configPath);
             if (SyncProtocol.TryImportBootstrapInvite(logDir, config, configPath, out SyncMode importedMode, out bool hasToken))
@@ -104,7 +110,7 @@ internal static class Program
             {
                 using var backend = new WildsBackendHost(config, localization, startInDemoMode: demoMode);
                 using var sync = new SyncSessionManager(config);
-                using var overlay = new OverlayWindow(config, localization);
+                using var overlay = new OverlayWindow(config, localization, mpoExpMode);
                 using var tray = new SystemTrayHost(overlay, backend, config, localization, logPath);
                 var updater = new UpdateCoordinator(
                     config: config,

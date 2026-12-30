@@ -13,7 +13,7 @@
     <ApplicationIcon>..\HunterPie\Resources\Icon.ico</ApplicationIcon>
     <AssemblyName>HunterPie.Lite</AssemblyName>
     <RootNamespace>HunterPie.Lite</RootNamespace>
-    <Version>2.1.2</Version>
+    <Version>2.1.3</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Description>Ultra-lightweight, read-only DirectComposition + Direct2D overlay for Monster Hunter Wilds powered by HunterPie's backend.</Description>
     <PublishSingleFile>false</PublishSingleFile>

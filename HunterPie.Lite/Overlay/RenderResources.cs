@@ -53,6 +53,9 @@ public sealed class RenderResources : IDisposable
     public ID2D1SolidColorBrush ArkveldViolet { get; }
     public ID2D1SolidColorBrush ArkveldGold { get; }
     public ID2D1SolidColorBrush LocalPlayerHighlight { get; }
+    public ID2D1SolidColorBrush PlatformSteam { get; }
+    public ID2D1SolidColorBrush PlatformPlayStation { get; }
+    public ID2D1SolidColorBrush PlatformXbox { get; }
     public ID2D1SolidColorBrush[] PlayerSlotBrushes { get; }
 
     public ID2D1Factory1 D2DFactory { get; }
@@ -121,6 +124,9 @@ public sealed class RenderResources : IDisposable
         ArkveldViolet = ctx.CreateSolidColorBrush(Rgba(0xA8, 0x55, 0xF7, 0.95f));
         ArkveldGold = ctx.CreateSolidColorBrush(Rgba(0xFB, 0xBF, 0x24, 0.98f));
         LocalPlayerHighlight = ctx.CreateSolidColorBrush(Rgba(0x38, 0xBD, 0xF8, 0.16f));
+        PlatformSteam = ctx.CreateSolidColorBrush(Rgba(0x66, 0xC0, 0xF4, 0.95f));
+        PlatformPlayStation = ctx.CreateSolidColorBrush(Rgba(0x3B, 0x9E, 0xFF, 0.95f));
+        PlatformXbox = ctx.CreateSolidColorBrush(Rgba(0x4A, 0xDE, 0x80, 0.95f));
 
         PlayerSlotBrushes =
         [
@@ -334,6 +340,9 @@ public sealed class RenderResources : IDisposable
         ArkveldViolet.Dispose();
         ArkveldGold.Dispose();
         LocalPlayerHighlight.Dispose();
+        PlatformSteam.Dispose();
+        PlatformPlayStation.Dispose();
+        PlatformXbox.Dispose();
 
         foreach (ID2D1SolidColorBrush brush in PlayerSlotBrushes)
             brush.Dispose();
